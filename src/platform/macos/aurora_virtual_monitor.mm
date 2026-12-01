@@ -163,31 +163,31 @@ namespace display_device {
     }
 
     /** @brief Read the exact active display mode without falling back to the main screen. */
-    std::optional<aurora_virtual_target_t> read_target(const display_t &display) {
+    std::optional<aurora_virtual_target_t> read_target(const display_t &display, pixel_mode_t configured) {
       if (!display.active || display.mirrored || display.mirror_source || display.builtin || !std::isfinite(display.x) || !std::isfinite(display.y) || !std::isfinite(display.width) || !std::isfinite(display.height) || display.width <= 0 || display.height <= 0) {
         return std::nullopt;
       }
-      const auto mode = CGDisplayCopyDisplayMode(display.id);
-      if (!mode) {
-        return std::nullopt;
+      std::optional<pixel_mode_t> reported;
+      if (const auto mode = CGDisplayCopyDisplayMode(display.id)) {
+        const auto width = CGDisplayModeGetPixelWidth(mode);
+        const auto height = CGDisplayModeGetPixelHeight(mode);
+        const auto rate = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        constexpr auto max_pixels = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        if (width > max_pixels || height > max_pixels) return std::nullopt;
+        reported = pixel_mode_t {static_cast<int>(width), static_cast<int>(height), rate};
       }
-      const auto width = CGDisplayModeGetPixelWidth(mode);
-      const auto height = CGDisplayModeGetPixelHeight(mode);
-      const auto rate = CGDisplayModeGetRefreshRate(mode);
-      CGDisplayModeRelease(mode);
-      constexpr auto max_pixels = static_cast<std::size_t>(std::numeric_limits<int>::max());
-      if (!width || !height || width > max_pixels || height > max_pixels || !std::isfinite(rate) || rate <= 0) {
-        return std::nullopt;
-      }
+      const auto mode = observed_mode(display, reported, configured);
+      if (!mode) return std::nullopt;
       return aurora_virtual_target_t {
         display.id,
         display.x,
         display.y,
         display.width,
         display.height,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        rate
+        mode->width,
+        mode->height,
+        mode->refresh_rate
       };
     }
   }  // namespace
@@ -300,6 +300,7 @@ namespace display_device {
       return fail(registration);
     }
 
+    const pixel_mode_t configured {width, height, static_cast<double>(refresh_rate)};
     bool placed = false;
     const auto deadline = steady_clock::now() + 5s;
     while (steady_clock::now() < deadline) {
@@ -313,10 +314,10 @@ namespace display_device {
               return fail(monitor_error::configure);
             }
             placed = true;
-          } else if (const auto mode = read_target(*display);
+          } else if (const auto mode = read_target(*display, configured);
                      mode && layout_preserved(*before, *online, state.native_id) &&
                      ready(*display, *origin, width, height, refresh_rate, mode->width, mode->height, mode->refresh_rate)) {
-            registry.publish(*state.slot, state.native_id);
+            registry.publish(*state.slot, state.native_id, configured);
             report(monitor_error::none);
             return monitor;
           }
@@ -388,7 +389,7 @@ namespace display_device {
     }
     const auto online = online_topology();
     const auto *display = online ? online->find(id) : nullptr;
-    return display && read_target(*display).has_value();
+    return display && read_target(*display, registry.configured_mode(*state_->slot)).has_value();
   }
 
   std::optional<std::vector<aurora_virtual_target_t>> aurora_virtual_monitor_t::enumerate_owned() {
@@ -402,7 +403,7 @@ namespace display_device {
     for (std::size_t i = 0; i < slots_t::limit; ++i) {
       const auto id = registry.published(i);
       if (const auto *display = id ? online->find(id) : nullptr) {
-        if (const auto target = read_target(*display)) {
+        if (const auto target = read_target(*display, registry.configured_mode(i))) {
           outputs.push_back(*target);
         }
       }

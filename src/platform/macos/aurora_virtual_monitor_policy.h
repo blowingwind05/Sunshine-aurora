@@ -113,6 +113,29 @@ namespace display_device::mac_virtual_monitor {
            actual_width == width && actual_height == height && std::abs(actual_rate - rate) <= 0.1;
   }
 
+  struct pixel_mode_t {
+    int width, height;
+    double refresh_rate;
+  };
+
+  /** @brief Quartz can omit mode metadata for an active, owned 1x virtual display. */
+  inline std::optional<pixel_mode_t> observed_mode(const display_t &display, std::optional<pixel_mode_t> reported, pixel_mode_t configured) {
+    const bool has_rate = reported && std::isfinite(reported->refresh_rate) && reported->refresh_rate > 0;
+    if (reported && reported->width > 0 && reported->height > 0 && has_rate) {
+      return reported;
+    }
+    // This fallback is valid only for the single non-HiDPI mode we applied.
+    if (configured.width <= 0 || configured.height <= 0 ||
+        !std::isfinite(configured.refresh_rate) || configured.refresh_rate <= 0 ||
+        display.width != configured.width || display.height != configured.height ||
+        (reported && ((reported->width && reported->width != configured.width) ||
+                      (reported->height && reported->height != configured.height)))) {
+      return std::nullopt;
+    }
+    if (has_rate) configured.refresh_rate = reported->refresh_rate;
+    return configured;
+  }
+
   /** @brief Maintain a small Host-wide cap, including owned IDs whose removal is pending. */
   class slots_t {
   public:
@@ -130,8 +153,9 @@ namespace display_device::mac_virtual_monitor {
     }
 
     /** @brief Publish an ID only after the extended target has been verified. */
-    void publish(std::size_t index, display_id_t id) {
+    void publish(std::size_t index, display_id_t id, pixel_mode_t mode) {
       slots_[index].id = id;
+      slots_[index].mode = mode;
     }
 
     /** @brief Keep a release in the cap until the exact ID disappears. Zero is unidentifiable. */
@@ -158,6 +182,10 @@ namespace display_device::mac_virtual_monitor {
       return slots_[index].retired ? 0 : slots_[index].id;
     }
 
+    pixel_mode_t configured_mode(std::size_t index) const {
+      return slots_[index].mode;
+    }
+
     /** @brief Reserve known native IDs for Aurora during publication and delayed removal. */
     bool contains(display_id_t id) const {
       return id && std::any_of(slots_.begin(), slots_.end(), [id](const auto &slot) { return slot.id == id; });
@@ -169,6 +197,7 @@ namespace display_device::mac_virtual_monitor {
       bool used = false;
       bool retired = false;
       display_id_t id = 0;
+      pixel_mode_t mode {};
     };
 
     std::array<entry_t, limit> slots_ {};

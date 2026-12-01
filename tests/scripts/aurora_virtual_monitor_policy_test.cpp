@@ -75,12 +75,26 @@ int main() {
   require(ready(virtual_display, *origin, 1920, 1080, 60, 1920, 1080, 59.94), "verified mode and origin");
   require(!ready(virtual_display, *origin, 1920, 1080, 60, 1280, 720, 60) && !ready(virtual_display, *origin, 1920, 1080, 60, 1920, 1080, 0) && !ready(virtual_display, {1470, 0}, 1920, 1080, 60, 1920, 1080, 60), "reject mismatched mode and origin");
 
+  const pixel_mode_t configured {1920, 1080, 60};
+  const auto fallback = observed_mode(virtual_display, std::nullopt, configured);
+  require(fallback && ready(virtual_display, *origin, 1920, 1080, 60,
+    fallback->width, fallback->height, fallback->refresh_rate), "missing Quartz mode can use verified 1x geometry");
+  require(observed_mode(virtual_display, pixel_mode_t {1920, 1080, 0}, configured).has_value(),
+    "missing refresh can use the applied virtual refresh rate");
+  require(!observed_mode(virtual_display, std::nullopt, {2940, 1912, 60}),
+    "missing mode cannot hide mismatched screen bounds");
+  require(!observed_mode(virtual_display, pixel_mode_t {1280, 720, 0}, configured),
+    "missing refresh cannot hide mismatched reported pixels");
+  const auto measured = observed_mode(virtual_display, pixel_mode_t {1920, 1080, 59.94}, configured);
+  require(measured && measured->refresh_rate == 59.94, "complete Quartz mode takes precedence");
+
   slots_t slots;
   const auto first = slots.reserve();
   const auto second = slots.reserve();
   require(first && second && *first != *second && !slots.reserve(), "Host-wide capacity includes pending creates");
   require(!slots.published(*first), "pending output must not be enumerated");
-  slots.publish(*second, 43);
+  slots.publish(*second, 43, {1920, 1080, 60});
+  require(slots.configured_mode(*second).width == 1920, "keep the configured mode with the owned ID");
   slots.retire(*first, 42);
   require(slots.contains(42) && slots.contains(43) && !slots.contains(44), "ordinary capture excludes live and retiring owned IDs");
   slots.reap(after);
