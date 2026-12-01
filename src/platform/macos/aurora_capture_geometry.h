@@ -34,6 +34,20 @@ namespace platf::mac_capture {
     return geometry_t {static_cast<int>(x), static_cast<int>(y), static_cast<int>(width), static_cast<int>(height), static_cast<int>(pixels_wide), static_cast<int>(pixels_high)};
   }
 
+  /** @brief Use verified 1x virtual geometry only when Quartz omits part of the pixel mode. */
+  inline std::optional<geometry_t> capture_geometry(double x, double y, double width, double height,
+    std::size_t pixels_wide, std::size_t pixels_high, const geometry_t *verified_virtual) {
+    if (pixels_wide && pixels_high) {
+      return make_geometry(x, y, width, height, pixels_wide, pixels_high);
+    }
+    if (!verified_virtual || width != verified_virtual->pixel_width || height != verified_virtual->pixel_height ||
+        (pixels_wide && pixels_wide != static_cast<std::size_t>(verified_virtual->pixel_width)) ||
+        (pixels_high && pixels_high != static_cast<std::size_t>(verified_virtual->pixel_height))) {
+      return std::nullopt;
+    }
+    return make_geometry(x, y, width, height, verified_virtual->pixel_width, verified_virtual->pixel_height);
+  }
+
   /** @brief Whether the pinned display's origin, logical bounds and source mode still match. */
   constexpr bool same_geometry(const geometry_t &a, const geometry_t &b) {
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&

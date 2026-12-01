@@ -30,6 +30,16 @@ int main() {
   require(resized && !same_geometry(*right, *resized), "backing mode change invalidates old capture");
   require(compatible_output(*right, 1280, 720) && !compatible_output(*right, 1024, 768) && !compatible_output(*right, 0, 0) && !compatible_output(*right, 161, 91), "output size and aspect checks");
 
+  const auto virtual_screen = make_geometry(1470, 0, 2940, 1912, 2940, 1912);
+  require(virtual_screen.has_value(), "registered 1x virtual display geometry");
+  const auto missing_mode = capture_geometry(1470, 0, 2940, 1912, 0, 0, &*virtual_screen);
+  require(missing_mode && same_geometry(*missing_mode, *virtual_screen), "switch accepts verified virtual geometry without Quartz mode");
+  require(!capture_geometry(1470, 0, 2940, 1912, 0, 0, nullptr), "physical capture still needs its Quartz pixel mode");
+  require(!capture_geometry(1470, 0, 1470, 956, 0, 0, &*virtual_screen), "virtual fallback requires matching 1x bounds");
+  require(!capture_geometry(1470, 0, 2940, 1912, 1920, 0, &*virtual_screen), "virtual fallback cannot hide conflicting pixel mode data");
+  const auto moved_target = capture_geometry(1480, 0, 2940, 1912, 0, 0, &*virtual_screen);
+  require(moved_target && !same_geometry(*moved_target, *virtual_screen), "reconfiguration invalidates the pinned pointer target");
+
   const auto center = absolute_point(*right, 1470, 0, 1280, 720, 2110, 360);
   require(center && center->x == 2110 && center->y == 360, "global position is not translated twice");
   const auto edge = absolute_point(*right, 1470, 0, 1280, 720, 2750, 720);

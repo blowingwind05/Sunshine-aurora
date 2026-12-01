@@ -56,6 +56,8 @@ typedef void (^FrameSinkBlock)(CMSampleBufferRef);
  * @return Initialized AVVideo instance, or nil on failure.
  */
 - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate excludeCursor:(BOOL)excludeCursor;
+- (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate excludeCursor:(BOOL)excludeCursor
+           pixelWidth:(int)pixelWidth pixelHeight:(int)pixelHeight;
 
 /** @brief Verify cursor exclusion on a screen input without starting capture. */
 + (BOOL)canExcludeCursorForDisplay:(CGDirectDisplayID)displayID;

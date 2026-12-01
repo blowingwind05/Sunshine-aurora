@@ -80,6 +80,7 @@ namespace platf {
     struct exact_target_t {
       CGDirectDisplayID id;
       mac_capture::geometry_t geometry;
+      std::optional<std::uint32_t> virtual_serial;
       bool ready = false;
       bool failed = false;
       bool input_enabled = false;
@@ -98,20 +99,18 @@ namespace platf {
     std::shared_ptr<exact_target_t> exact_target;  ///< Never cleared implicitly on capture failure.
 
     /** @brief Read the actual active display geometry without a primary-display fallback. */
-    std::optional<mac_capture::geometry_t> exact_geometry(CGDirectDisplayID id) {
+    std::optional<mac_capture::geometry_t> exact_geometry(CGDirectDisplayID id, const mac_capture::geometry_t *verified_virtual = nullptr) {
       if (!id || !CGDisplayIsOnline(id) || !CGDisplayIsActive(id) ||
           CGDisplayIsAsleep(id) || CGDisplayIsInMirrorSet(id)) {
         return std::nullopt;
       }
       const auto mode = CGDisplayCopyDisplayMode(id);
-      if (!mode) {
-        return std::nullopt;
-      }
-      const auto width = CGDisplayModeGetPixelWidth(mode);
-      const auto height = CGDisplayModeGetPixelHeight(mode);
-      CGDisplayModeRelease(mode);
+      const auto width = mode ? CGDisplayModeGetPixelWidth(mode) : 0;
+      const auto height = mode ? CGDisplayModeGetPixelHeight(mode) : 0;
+      if (mode) CGDisplayModeRelease(mode);
       const auto bounds = CGDisplayBounds(id);
-      return mac_capture::make_geometry(bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, width, height);
+      return mac_capture::capture_geometry(bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
+        width, height, verified_virtual);
     }
 
     /** @brief Require exact lease evidence for a known or Aurora-branded virtual display. */
@@ -122,19 +121,26 @@ namespace platf {
       using display_device::aurora_virtual_monitor_t;
       const bool managed = aurora_virtual_monitor_t::owns_capture_id(id);
       const bool aurora_branded = CGDisplayVendorNumber(id) == 0x4155 && CGDisplayModelNumber(id) == 0xA701;
+      std::optional<mac_capture::geometry_t> verified_virtual;
+      std::optional<std::uint32_t> virtual_serial;
       if (owns_virtual) {
         if (!managed || !owns_virtual(id)) {
           return {};
         }
         const auto ready = aurora_virtual_monitor_t::enumerate_owned();
-        if (!ready || std::none_of(ready->begin(), ready->end(), [id](const auto &display) { return display.id == id; })) {
-          return {};
-        }
+        if (!ready) return {};
+        const auto found = std::find_if(ready->begin(), ready->end(), [id](const auto &display) { return display.id == id; });
+        if (found == ready->end()) return {};
+        verified_virtual = mac_capture::make_geometry(found->x, found->y, found->logical_width, found->logical_height,
+          found->width, found->height);
+        if (!verified_virtual) return {};
+        virtual_serial = CGDisplaySerialNumber(id);
       } else if (managed || aurora_branded) {
         return {};
       }
-      const auto geometry = exact_geometry(id);
-      return geometry ? std::make_shared<exact_target_t>(exact_target_t {id, *geometry}) : nullptr;
+      const auto geometry = exact_geometry(id, verified_virtual ? &*verified_virtual : nullptr);
+      if (!geometry || (verified_virtual && !mac_capture::same_geometry(*geometry, *verified_virtual))) return {};
+      return std::make_shared<exact_target_t>(exact_target_t {id, *geometry, virtual_serial});
     }
 
     /** @brief Read the current pinned revision for enumeration or capture open. */
@@ -145,7 +151,8 @@ namespace platf {
 
     /** @brief Require the same active display, logical bounds and source mode. */
     bool target_geometry_matches(const exact_target_t &target) {
-      const auto current = exact_geometry(target.id);
+      if (target.virtual_serial && CGDisplaySerialNumber(target.id) != *target.virtual_serial) return false;
+      const auto current = exact_geometry(target.id, target.virtual_serial ? &target.geometry : nullptr);
       return current && mac_capture::same_geometry(*current, target.geometry);
     }
 
@@ -669,7 +676,8 @@ namespace platf {
           @try {
             // Exact capture uses a client-drawn cursor after the presentation barrier, even
             // when the stream originally negotiated relative pointer mode.
-            av_capture = [[AVVideo alloc] initWithDisplay:display_id frameRate:config.framerate excludeCursor:YES];
+            av_capture = [[AVVideo alloc] initWithDisplay:display_id frameRate:config.framerate excludeCursor:YES
+                                               pixelWidth:geometry.pixel_width pixelHeight:geometry.pixel_height];
             if (!av_capture) {
               return false;
             }

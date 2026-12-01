@@ -57,22 +57,30 @@ static BOOL excludeScreenCursor(AVCaptureScreenInput *input) {
 }
 
 - (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate excludeCursor:(BOOL)excludeCursor {
-  self = [super init];
-
   CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
   if (!mode) {
     [self release];
     return nil;
   }
+  int width = (int) CGDisplayModeGetPixelWidth(mode);
+  int height = (int) CGDisplayModeGetPixelHeight(mode);
+  CFRelease(mode);
+  return [self initWithDisplay:displayID frameRate:frameRate excludeCursor:excludeCursor pixelWidth:width pixelHeight:height];
+}
 
+- (id)initWithDisplay:(CGDirectDisplayID)displayID frameRate:(int)frameRate excludeCursor:(BOOL)excludeCursor
+           pixelWidth:(int)pixelWidth pixelHeight:(int)pixelHeight {
+  self = [super init];
+  if (!self || pixelWidth <= 0 || pixelHeight <= 0 || frameRate <= 0) {
+    [self release];
+    return nil;
+  }
   self.displayID = displayID;
   self.pixelFormat = kCVPixelFormatType_32BGRA;
-  self.frameWidth = (int) CGDisplayModeGetPixelWidth(mode);
-  self.frameHeight = (int) CGDisplayModeGetPixelHeight(mode);
+  self.frameWidth = pixelWidth;
+  self.frameHeight = pixelHeight;
   self.minFrameDuration = CMTimeMake(1, frameRate);
   self.session = [[AVCaptureSession alloc] init];
-
-  CFRelease(mode);
 
   AVCaptureScreenInput *screenInput = [[AVCaptureScreenInput alloc] initWithDisplayID:self.displayID];
   if (!screenInput || (excludeCursor && !excludeScreenCursor(screenInput))) {
