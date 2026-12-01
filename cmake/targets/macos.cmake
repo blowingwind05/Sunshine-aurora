@@ -1,20 +1,25 @@
 # macos specific target definitions
 
 option(AURORA_MACOS_PRIVACY_PREVIEW "Enable Aurora's experimental macOS privacy curtain" OFF)
+if(AURORA_SUNSHINE_HOST)
+    find_library(SCREEN_CAPTURE_KIT_LIBRARY ScreenCaptureKit REQUIRED)
+    set(aurora_screen_capture_source "${CMAKE_SOURCE_DIR}/src/platform/macos/sc_capture.mm")
+    target_sources(${sunshine_engine_target} PRIVATE "${aurora_screen_capture_source}")
+    set_source_files_properties("${aurora_screen_capture_source}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(${sunshine_engine_target} ${SCREEN_CAPTURE_KIT_LIBRARY})
+endif()
 if(AURORA_MACOS_PRIVACY_PREVIEW)
     if(NOT AURORA_SUNSHINE_HOST)
         message(FATAL_ERROR "The Aurora macOS privacy curtain requires AURORA_SUNSHINE_HOST")
     endif()
-    find_library(SCREEN_CAPTURE_KIT_LIBRARY ScreenCaptureKit REQUIRED)
     find_library(AURORA_IMAGE_IO_LIBRARY ImageIO REQUIRED)
     set(aurora_privacy_sources
         "${CMAKE_SOURCE_DIR}/src/platform/macos/aurora_privacy.mm"
-        "${CMAKE_SOURCE_DIR}/src/platform/macos/aurora_privacy_artwork.mm"
-        "${CMAKE_SOURCE_DIR}/src/platform/macos/sc_capture.mm")
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/aurora_privacy_artwork.mm")
     target_sources(${sunshine_engine_target} PRIVATE ${aurora_privacy_sources})
     set_source_files_properties(${aurora_privacy_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_definitions(${sunshine_engine_target} PRIVATE AURORA_MACOS_PRIVACY_PREVIEW=1)
-    target_link_libraries(${sunshine_engine_target} ${SCREEN_CAPTURE_KIT_LIBRARY} ${AURORA_IMAGE_IO_LIBRARY})
+    target_link_libraries(${sunshine_engine_target} ${AURORA_IMAGE_IO_LIBRARY})
 endif()
 
 if (SUNSHINE_BUILD_HOMEBREW)

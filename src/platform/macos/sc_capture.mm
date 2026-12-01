@@ -23,13 +23,47 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
                          width:(int)width
                         height:(int)height
                      frameRate:(int)frameRate {
+  return [self initWithFilter:filter width:width height:height frameRate:frameRate
+                  pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange showsCursor:YES];
+}
+
+- (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
+                            width:(int)width
+                           height:(int)height
+                        frameRate:(int)frameRate
+                      pixelFormat:(OSType)pixelFormat {
+  dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+  __block SCDisplay *target = nil;
+  [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+    completionHandler:^(SCShareableContent *content, NSError *error) {
+      if (!error) {
+        for (SCDisplay *display in content.displays) {
+          if (display.displayID == displayID) {
+            target = display;
+            break;
+          }
+        }
+      }
+      dispatch_semaphore_signal(ready);
+    }];
+  if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 || !target) return nil;
+  SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+  return [self initWithFilter:filter width:width height:height frameRate:frameRate pixelFormat:pixelFormat showsCursor:NO];
+}
+
+- (instancetype)initWithFilter:(SCContentFilter *)filter
+                         width:(int)width
+                        height:(int)height
+                     frameRate:(int)frameRate
+                   pixelFormat:(OSType)pixelFormat
+                   showsCursor:(BOOL)showsCursor {
   self = [super init];
   if (self) {
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     config.width = width;
     config.height = height;
-    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    config.showsCursor = YES;
+    config.pixelFormat = pixelFormat;
+    config.showsCursor = showsCursor;
     config.captureResolution = SCCaptureResolutionBest;
     config.preservesAspectRatio = YES;
     // Upstream #5511 avoids phase locking with WindowServer and gives the

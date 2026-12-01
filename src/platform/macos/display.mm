@@ -28,6 +28,7 @@
   #include "src/platform/macos/aurora_capture_geometry.h"
   #include "src/platform/macos/aurora_capture_target.h"
   #include "src/platform/macos/aurora_virtual_monitor.h"
+  #import "src/platform/macos/sc_capture.h"
 #endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
   #include "src/platform/macos/aurora_privacy.h"
@@ -614,17 +615,20 @@ namespace platf {
 #ifdef AURORA_SUNSHINE_HOST
   namespace {
     /** @brief VideoToolbox capture bound to one exact Mac display selection. */
-    struct exact_av_display_t: av_display_t {
+    struct exact_mac_display_t: av_display_t {
       std::shared_ptr<exact_target_t> target;
       std::shared_ptr<av_samples_t> samples = std::make_shared<av_samples_t>();
       std::shared_ptr<av_sample_buf_t> first_frame;
+      SCCapture *sc_capture {};
       OSType format {};
       int output_width {}, output_height {};
 
-      explicit exact_av_display_t(std::shared_ptr<exact_target_t> requested):
+      explicit exact_mac_display_t(std::shared_ptr<exact_target_t> requested):
           target {std::move(requested)} {}
 
-      ~exact_av_display_t() override {
+      ~exact_mac_display_t() override {
+        [sc_capture stop];
+        [sc_capture release];
         std::lock_guard lock {exact_mutex};
         target->ready = false;
         pause_pointer(*target);
@@ -636,7 +640,7 @@ namespace platf {
         if (exact_target != target) {
           return exact_target ? capture_e::reinit : capture_e::error;
         }
-        if (target->failed || !target_geometry_matches(*target)) {
+        if (target->failed || [sc_capture failed] || !target_geometry_matches(*target)) {
           target->ready = false;
           target->failed = true;
           pause_pointer(*target);
@@ -653,7 +657,16 @@ namespace platf {
                CVPixelBufferGetPixelFormatType(image) == format;
       }
 
-      /** @brief Bind AVCapture and wait for a real, matching first frame before publication. */
+      std::shared_ptr<av_sample_buf_t> take_frame() {
+        if (!sc_capture) return samples->take();
+        const auto frame = [sc_capture copyLatestSampleBufferWaiting:50 * NSEC_PER_MSEC];
+        if (!frame) return {};
+        auto sample = std::make_shared<av_sample_buf_t>(frame);
+        CFRelease(frame);
+        return sample;
+      }
+
+      /** @brief Bind the selected source and wait for a real, matching first frame before publication. */
       bool open(const video::config_t &config) {
         if (status() != capture_e::ok || config.framerate <= 0 ||
             !mac_capture::compatible_output(target->geometry, config.width, config.height)) {
@@ -676,15 +689,21 @@ namespace platf {
           @try {
             // Exact capture uses a client-drawn cursor after the presentation barrier, even
             // when the stream originally negotiated relative pointer mode.
-            av_capture = [[AVVideo alloc] initWithDisplay:display_id frameRate:config.framerate excludeCursor:YES
-                                               pixelWidth:geometry.pixel_width pixelHeight:geometry.pixel_height];
-            if (!av_capture) {
-              return false;
-            }
-            [av_capture setFrameWidth:output_width frameHeight:output_height];
-            av_capture.pixelFormat = format;
-            if (!start_live_output(samples)) {
-              return false;
+            if (target->virtual_serial) {
+              // AVCaptureScreenInput can reject newly added virtual displays during a live retarget.
+              sc_capture = [[SCCapture alloc] initWithDisplayID:display_id width:output_width height:output_height
+                                                    frameRate:config.framerate pixelFormat:format];
+              if (!sc_capture || ![sc_capture start]) {
+                BOOST_LOG(warning) << "Aurora ScreenCaptureKit could not start on virtual display " << display_id;
+                return false;
+              }
+            } else {
+              av_capture = [[AVVideo alloc] initWithDisplay:display_id frameRate:config.framerate excludeCursor:YES
+                                                 pixelWidth:geometry.pixel_width pixelHeight:geometry.pixel_height];
+              if (!av_capture) return false;
+              [av_capture setFrameWidth:output_width frameHeight:output_height];
+              av_capture.pixelFormat = format;
+              if (!start_live_output(samples)) return false;
             }
           } @catch (NSException *) {
             return false;
@@ -692,9 +711,9 @@ namespace platf {
         }
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (std::chrono::steady_clock::now() < deadline && status() == capture_e::ok) {
-          if (auto sample = samples->take()) {
+          if (auto sample = take_frame()) {
             if (!valid_frame(sample)) {
-              return false;
+              continue;
             }
             std::lock_guard lock {exact_mutex};
             if (exact_target != target || target->failed || !target_geometry_matches(*target)) {
@@ -752,7 +771,7 @@ namespace platf {
             return current;
           }
           if (!sample) {
-            sample = samples->take();
+            sample = take_frame();
             if (!sample) {
               if (std::chrono::steady_clock::now() >= deadline) {
                 return capture_e::error;
@@ -867,7 +886,8 @@ namespace platf {
   #endif
     @autoreleasepool {
       if (const auto pinned = current_exact_target()) {
-        return target_geometry_matches(*pinned) && [AVVideo canExcludeCursorForDisplay:pinned->id];
+        return target_geometry_matches(*pinned) &&
+               (pinned->virtual_serial || [AVVideo canExcludeCursorForDisplay:pinned->id]);
       }
       return [AVVideo canExcludeCursorForDisplay:parse_display_id(display_name).value_or(CGMainDisplayID())];
     }
@@ -890,7 +910,7 @@ namespace platf {
         mark_exact_failed(pinned);
         return nullptr;
       }
-      auto exact = std::make_shared<exact_av_display_t>(pinned);
+      auto exact = std::make_shared<exact_mac_display_t>(pinned);
       if (!exact->open(config)) {
         mark_exact_failed(pinned);
         BOOST_LOG(warning) << "Aurora exact display did not yield a matching capture frame for CGDirectDisplayID " << pinned->id;

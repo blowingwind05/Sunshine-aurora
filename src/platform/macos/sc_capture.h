@@ -6,6 +6,7 @@
 #pragma once
 
 #import <CoreMedia/CoreMedia.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
@@ -14,6 +15,11 @@
                          width:(int)width
                         height:(int)height
                      frameRate:(int)frameRate;
+- (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
+                            width:(int)width
+                           height:(int)height
+                        frameRate:(int)frameRate
+                      pixelFormat:(OSType)pixelFormat;
 - (BOOL)start;
 - (void)stop;
 - (BOOL)failed;
