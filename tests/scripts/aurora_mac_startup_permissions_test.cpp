@@ -5,14 +5,19 @@
 
 #include <ApplicationServices/ApplicationServices.h>
 
+#include <cstdint>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 
+#include "src/platform/aurora_session_safety.h"
 #include "src/platform/common.h"
 
 namespace {
   bool accessibility_granted {};
   bool screen_capture_granted {};
+  bool post_event_granted {};
+  bool on_console {true};
   std::string requests;
 }  // namespace
 
@@ -38,6 +43,22 @@ bool CGRequestScreenCaptureAccess() {
   return screen_capture_granted;
 }
 
+/// @brief Stub the permission for posting a shortcut without sending any events.
+bool CGPreflightPostEventAccess() {
+  return post_event_granted;
+}
+
+/// @brief Supply console-session state without reading or altering the real session.
+CFDictionaryRef CGSessionCopyCurrentDictionary() {
+  const auto uid = static_cast<std::int64_t>(geteuid());
+  const auto number = CFNumberCreate(nullptr, kCFNumberSInt64Type, &uid);
+  const void *keys[] = {kCGSessionOnConsoleKey, kCGSessionLoginDoneKey, kCGSessionUserIDKey};
+  const void *values[] = {on_console ? kCFBooleanTrue : kCFBooleanFalse, kCFBooleanTrue, number};
+  const auto session = CFDictionaryCreate(nullptr, keys, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFRelease(number);
+  return session;
+}
+
 /// @brief Exercise every combination of grants without triggering system dialogs.
 int main() {
   for (const bool screen : {false, true}) {
@@ -53,5 +74,23 @@ int main() {
         return 1;
       }
     }
+  }
+
+  accessibility_granted = false;
+  post_event_granted = true;
+  if (!platf::aurora_safety::lock_available()) {
+    std::cerr << "PostEvent is sufficient to lock the current user's console\n";
+    return 1;
+  }
+  post_event_granted = false;
+  if (platf::aurora_safety::lock_available()) {
+    std::cerr << "Lock Screen requires PostEvent permission\n";
+    return 1;
+  }
+  post_event_granted = true;
+  on_console = false;
+  if (platf::aurora_safety::lock_available()) {
+    std::cerr << "Lock Screen requires the current user's active console\n";
+    return 1;
   }
 }

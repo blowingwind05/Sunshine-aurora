@@ -263,6 +263,7 @@ namespace aurora_privacy {
       return std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - coverage::clock::now()), 0ns, limit);
     }
 
+    /** @brief Select the capture display and exclude the curtain later verified by WindowServer. */
     SCContentFilter *create_filter(const session_ptr &session, coverage::clock::time_point deadline) {
       if (remaining(deadline, 3s) == 0ns) return nil;
       dispatch_semaphore_t ready = dispatch_semaphore_create(0);
@@ -276,22 +277,33 @@ namespace aurora_privacy {
         dispatch_semaphore_signal(ready);
       }];
       if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, remaining(deadline, 3s).count())) != 0 ||
-          !session->lifetime.valid() || shareable.displays.count != 1) {
+          !session->lifetime.valid() || !shareable) {
         return nil;
       }
 
-      SCDisplay *display = shareable.displays.firstObject;
-      if (display.displayID != session->display) {
+      SCDisplay *display = nil;
+      for (SCDisplay *candidate in shareable.displays) {
+        if (candidate.displayID == session->display) {
+          display = candidate;
+          break;
+        }
+      }
+      if (!display) {
         return nil;
       }
+      // The window ID selects the SCK exclusion. WindowServer independently checks its
+      // process, bounds, layer and coverage before capture and while the curtain is active.
       for (SCWindow *window in shareable.windows) {
-        if (window.windowID == session->window && window.owningApplication.processID == getpid() &&
-            window.isOnScreen && window.windowLayer == CGWindowLevelForKey(kCGMaximumWindowLevelKey) &&
-            CGRectContainsRect(window.frame, display.frame)) {
+        if (window.windowID == session->window) {
           return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[window]];
         }
       }
-      // The first shareable snapshot may predate WindowServer committing the curtain.
+      // Some catalogs omit the individual curtain but still list its owning host.
+      for (SCRunningApplication *application in shareable.applications) {
+        if (application.processID == getpid()) {
+          return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:@[application] exceptingWindows:@[]];
+        }
+      }
       return nil;
     }
   }
@@ -382,6 +394,7 @@ namespace aurora_privacy {
         result->set_value(show_curtain(session, configured_display));
       });
       if (shown.wait_for(remaining(deadline, 2s)) != std::future_status::ready || !shown.get()) {
+        BOOST_LOG(warning) << "Aurora privacy could not show the curtain on the selected display";
         return {};
       }
 
@@ -391,6 +404,7 @@ namespace aurora_privacy {
         filter = create_filter(session, deadline);
       }
       if (!filter || !session->lifetime.valid()) {
+        BOOST_LOG(warning) << "Aurora privacy could not select a ScreenCaptureKit filter for its display and curtain";
         return {};
       }
 
@@ -409,6 +423,7 @@ namespace aurora_privacy {
       session->capture = [[SCCapture alloc] initWithFilter:filter width:width height:height frameRate:fps
                                                pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange showsCursor:show_cursor];
       if (![session->capture startWithin:remaining(deadline, 3s).count()]) {
+        BOOST_LOG(warning) << "Aurora privacy could not start the filtered capture";
         return {};
       }
       session->first_frame = [session->capture copyLatestSampleBufferWaiting:remaining(deadline, 1s).count()];
@@ -416,6 +431,7 @@ namespace aurora_privacy {
       if (coverage::clock::now() >= deadline || !healthy(session) || !image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
           CVPixelBufferGetHeight(image) != static_cast<size_t>(height) ||
           CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        BOOST_LOG(warning) << "Aurora privacy could not confirm a filtered frame at the negotiated format";
         return {};
       }
 

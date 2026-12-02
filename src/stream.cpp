@@ -2671,6 +2671,13 @@ namespace stream {
       session.safety = safety_sessions.attach(session.client_cert, session.safety_id,
                                                !session.config.audio.flags[audio::config_t::HOST_AUDIO]);
       session.safety_attached = true;
+  #ifdef __APPLE__
+      if (session.safety) {
+        BOOST_LOG(info) << "Aurora session safety negotiated; macOS lock available: " << platf::aurora_safety::lock_available();
+      } else {
+        BOOST_LOG(info) << "Aurora session safety unavailable for this stream; paired session ID present: " << !session.safety_id.empty();
+      }
+  #endif
 #endif
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};

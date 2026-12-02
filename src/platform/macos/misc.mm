@@ -827,7 +827,9 @@ namespace platf::aurora_safety {
   }  // namespace
 
   bool lock_available() {
-    return is_console_session() && AXIsProcessTrusted() && CGPreflightPostEventAccess();
+    // Lock Screen uses an event sent to the signed-in user's console session.
+    // PostEvent is the permission for this operation, independently of AX access.
+    return is_console_session() && CGPreflightPostEventAccess();
   }
 
   bool lock_desktop() {
