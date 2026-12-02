@@ -48,9 +48,6 @@
   #include "upnp.h"
 #endif
 #include "video.h"
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-  #include "src/platform/macos/misc.h"
-#endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
   #include "src/platform/macos/aurora_privacy.h"
 #endif
@@ -155,15 +152,6 @@ WINAPI BOOL ConsoleCtrlHandler(DWORD type) {
 constexpr bool tray_is_enabled = true;  ///< Compile-time flag indicating tray support is enabled.
 #else
 constexpr bool tray_is_enabled = false;
-#endif
-
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-/** @brief Check for accessibility consent during the initial macOS permission setup. */
-static void pollMacStartupPermissions(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) {
-  if (!shutdown_event->peek() && platf::poll_startup_screen_capture_permission()) {
-    task_pool.pushDelayed(pollMacStartupPermissions, 2s, shutdown_event);
-  }
-}
 #endif
 
 /**
@@ -507,9 +495,6 @@ int main(int argc, char *argv[]) {
   auto platf_deinit_guard = platf::init();
   if (!platf_deinit_guard) {
     BOOST_LOG(error) << "Platform failed to initialize"sv;
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-    task_pool.pushDelayed(pollMacStartupPermissions, 2s, shutdown_event);
-#endif
   }
 
   auto proc_deinit_guard = proc::init();

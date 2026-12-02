@@ -17,14 +17,6 @@ namespace platf {
    * @return True when Sunshine can capture the screen.
    */
   bool is_screen_capture_allowed();
-
-#ifdef AURORA_SUNSHINE_HOST
-  /**
-   * @brief Retry a first-launch screen capture prompt once accessibility has been granted.
-   * @return True while waiting for accessibility consent.
-   */
-  bool poll_startup_screen_capture_permission();
-#endif
 }  // namespace platf
 
 namespace dyn {
