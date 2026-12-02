@@ -47,6 +47,7 @@
 #include "nvhttp.h"
 #ifdef AURORA_SUNSHINE_HOST
   #include "aurora_client_proof.h"
+  #include "aurora_session_safety.h"
 #endif
 #include "platform/common.h"
 #include "process.h"
@@ -721,6 +722,14 @@ namespace nvhttp {
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
     launch_session->client_cert = identity ? identity->first : last_verified_client_cert;
     launch_session->client_name = identity ? identity->second : last_verified_client_name;
+#ifdef AURORA_SUNSHINE_HOST
+    if (identity && launch_session->rtsp_cipher) {
+      auto id = get_arg(args, "auroraSafetySession", "");
+      if (aurora::session_safety::valid_id(id)) {
+        launch_session->aurora_safety_id = std::move(id);
+      }
+    }
+#endif
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     unsigned char raw_payload[8];
@@ -2137,6 +2146,23 @@ namespace nvhttp {
     auto pem = crypto::pem(cert);
     return paired_identity_t {pem, get_client_status(pem).second};
   }
+
+  /** @brief Dispatch the session-scoped safety POST for a verified client certificate. */
+  void aurora_session_safety(https_server_t &server, resp_https_t response, req_https_t request) {
+    using SimpleWeb::StatusCode;
+    const auto command = aurora::session_safety::parse(request->query_string, request->content.size() == 0);
+    if (!command) {
+      aurora_text_response(response, StatusCode::client_error_bad_request, "failed");
+      return;
+    }
+    const auto identity = aurora_verified_peer(server, *request);
+    if (!identity) {
+      aurora_text_response(response, StatusCode::client_error_forbidden, "unavailable");
+      return;
+    }
+    aurora_text_response(response, StatusCode::success_ok,
+                         rtsp_stream::aurora_session_safety(identity->first, *command));
+  }
 #endif
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
@@ -2492,6 +2518,14 @@ namespace nvhttp {
 #endif
 #ifdef AURORA_SUNSHINE_HOST
     https_server.resource["^/aurora-wallpaper$"]["GET"] = authorized(aurora_wallpaper);
+#endif
+#ifdef AURORA_SUNSHINE_HOST
+    https_server.resource["^/aurora-session-safety$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+      aurora_session_safety(https_server, resp, req);
+    };
+    https_server.resource["^/aurora-session-safety$"]["GET"] = [](resp_https_t resp, req_https_t) {
+      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+    };
 #endif
     https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
 #ifdef AURORA_SUNSHINE_HOST

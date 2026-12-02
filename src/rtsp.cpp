@@ -1661,6 +1661,9 @@ namespace rtsp_stream {
     // Stop the server and join the server thread
     server.stop();
     rtsp_thread.join();
+#ifdef AURORA_SUNSHINE_HOST
+    aurora_session_safety_shutdown();
+#endif
   }
 
   /**

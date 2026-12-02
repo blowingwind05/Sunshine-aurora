@@ -3,6 +3,7 @@
  * @brief Definitions for microphone capture on macOS.
  */
 // local includes
+#include "src/audio.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -16,9 +17,12 @@ namespace platf {
    */
   struct av_mic_t: public mic_t {
     AVAudio *av_audio_capture {};  ///< AV audio capture.
+    bool live_tap = false;  ///< Short polling interval for the host playback control.
 
     ~av_mic_t() override {
-      [av_audio_capture release];
+      @autoreleasepool {
+        [av_audio_capture release];
+      }
     }
 
     /**
@@ -31,17 +35,18 @@ namespace platf {
       const uint32_t neededBytes = static_cast<uint32_t>(sample_in.size() * sizeof(float));
       uint8_t *dst = reinterpret_cast<uint8_t *>(sample_in.data());
 
+      const auto live_deadline = dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC);
       uint32_t remaining = neededBytes;
-
       while (remaining > 0) {
         uint32_t avail = 0;
         void *tail = TPCircularBufferTail(&av_audio_capture->audioSampleBuffer, &avail);
 
         if (avail == 0) {
-          // Using 5 second timeout to prevent indefinite hanging
-          dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
+          const auto timeout = live_tap ? live_deadline : dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC);
           if (dispatch_semaphore_wait(av_audio_capture->audioSemaphore, timeout) != 0) {
-            BOOST_LOG(warning) << "Audio sample timeout - no audio data received within 5 seconds"sv;
+            if (!live_tap) {
+              BOOST_LOG(warning) << "Audio sample timeout - no audio data received within 5 seconds"sv;
+            }
 
             // Fill with silence and return to prevent hanging
             std::fill(sample_in.begin(), sample_in.end(), 0.0f);
@@ -93,49 +98,51 @@ namespace platf {
      * @return Microphone capture object for the requested audio layout.
      */
     std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous_audio, bool host_audio_enabled) override {
-      auto mic = std::make_unique<av_mic_t>();
-      mic->av_audio_capture = [[AVAudio alloc] init];
+      @autoreleasepool {
+        auto mic = std::make_unique<av_mic_t>();
+        mic->av_audio_capture = [[AVAudio alloc] init];
 
-      // Set the host audio enabled flag from the stream configuration
-      mic->av_audio_capture.hostAudioEnabled = host_audio_enabled ? YES : NO;
-      BOOST_LOG(debug) << "Set hostAudioEnabled to: "sv << (host_audio_enabled ? "YES" : "NO");
+        // Set the host audio enabled flag from the stream configuration
+        mic->av_audio_capture.hostAudioEnabled = host_audio_enabled ? YES : NO;
+        BOOST_LOG(debug) << "Set hostAudioEnabled to: "sv << (host_audio_enabled ? "YES" : "NO");
 
-      if (config::audio.sink.empty()) {
-        // Use macOS system-wide audio tap
-        BOOST_LOG(info) << "Using macOS system audio tap for capture."sv;
-        BOOST_LOG(info) << "Sample rate: "sv << sample_rate << ", Frame size: "sv << frame_size << ", Channels: "sv << channels;
+        if (config::audio.sink.empty()) {
+          // Use macOS system-wide audio tap
+          BOOST_LOG(info) << "Using macOS system audio tap for capture."sv;
+          BOOST_LOG(info) << "Sample rate: "sv << sample_rate << ", Frame size: "sv << frame_size << ", Channels: "sv << channels;
 
-        if ([mic->av_audio_capture setupSystemTap:sample_rate frameSize:frame_size channels:channels]) {
-          BOOST_LOG(error) << "Failed to setup system audio tap."sv;
-          return nullptr;
-        }
-      } else {
-        // Use specified macOS audio sink
-        const char *audio_sink = config::audio.sink.c_str();
-        BOOST_LOG(info) << "Using configured audio sink "sv << audio_sink << " for capture."sv;
+          if ([mic->av_audio_capture setupSystemTap:sample_rate frameSize:frame_size channels:channels]) {
+            BOOST_LOG(error) << "Failed to setup system audio tap."sv;
+            return nullptr;
+          }
+        } else {
+          // Use specified macOS audio sink
+          const char *audio_sink = config::audio.sink.c_str();
+          BOOST_LOG(info) << "Using configured audio sink "sv << audio_sink << " for capture."sv;
 
-        if (!request_microphone_permission()) {
-          return nullptr;
-        }
-
-        if ((audio_capture_device = [AVAudio findMicrophone:[NSString stringWithUTF8String:audio_sink]]) == nullptr) {
-          BOOST_LOG(error) << "opening microphone '"sv << audio_sink << "' failed. Please set a valid input source in the Sunshine config."sv;
-          BOOST_LOG(error) << "Available inputs:"sv;
-
-          for (NSString *name in [AVAudio microphoneNames]) {
-            BOOST_LOG(error) << "\t"sv << [name UTF8String];
+          if (!request_microphone_permission()) {
+            return nullptr;
           }
 
-          return nullptr;
+          if ((audio_capture_device = [AVAudio findMicrophone:[NSString stringWithUTF8String:audio_sink]]) == nullptr) {
+            BOOST_LOG(error) << "opening microphone '"sv << audio_sink << "' failed. Please set a valid input source in the Sunshine config."sv;
+            BOOST_LOG(error) << "Available inputs:"sv;
+
+            for (NSString *name in [AVAudio microphoneNames]) {
+              BOOST_LOG(error) << "\t"sv << [name UTF8String];
+            }
+
+            return nullptr;
+          }
+
+          if ([mic->av_audio_capture setupMicrophone:audio_capture_device sampleRate:sample_rate frameSize:frame_size channels:channels]) {
+            BOOST_LOG(error) << "Failed to setup microphone."sv;
+            return nullptr;
+          }
         }
 
-        if ([mic->av_audio_capture setupMicrophone:audio_capture_device sampleRate:sample_rate frameSize:frame_size channels:channels]) {
-          BOOST_LOG(error) << "Failed to setup microphone."sv;
-          return nullptr;
-        }
+        return mic;
       }
-
-      return mic;
     }
 
     bool is_sink_available(const std::string &sink) override {
@@ -159,3 +166,18 @@ namespace platf {
     return std::make_unique<macos_audio_control_t>();
   }
 }  // namespace platf
+
+namespace audio::detail {
+  void prepare_live_mac_tap(platf::mic_t &mic) {
+    auto &tap = static_cast<platf::av_mic_t &>(mic);
+    tap.live_tap = true;
+
+    // Only the capture worker consumes the ring. A retained tap can have old
+    // samples queued from the time between media workers.
+    uint32_t available = 0;
+    TPCircularBufferTail(&tap.av_audio_capture->audioSampleBuffer, &available);
+    if (available) {
+      TPCircularBufferConsume(&tap.av_audio_capture->audioSampleBuffer, available);
+    }
+  }
+}  // namespace audio::detail

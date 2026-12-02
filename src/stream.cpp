@@ -26,6 +26,9 @@ extern "C" {
 }
 
 // local includes
+#ifdef AURORA_SUNSHINE_HOST
+  #include "aurora_session_safety.h"
+#endif
 #include "config.h"
 #include "display_device.h"
 #include "globals.h"
@@ -93,6 +96,9 @@ using asio::ip::udp;
 using namespace std::literals;
 
 namespace stream {
+#ifdef AURORA_SUNSHINE_HOST
+  static aurora::session_safety::sessions_t safety_sessions;  ///< Session policies retained through transport handoff.
+#endif
 
   /**
    * @brief Enumerates supported socket options.
@@ -513,6 +519,12 @@ namespace stream {
 
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
     aurora_privacy::session_ptr privacy;
+#endif
+
+#ifdef AURORA_SUNSHINE_HOST
+    std::string safety_id;  ///< Aurora's encrypted logical session ID.
+    std::shared_ptr<aurora::session_safety::session_t> safety;  ///< Owner and audio policy shared with replacement transports.
+    bool safety_attached = false;  ///< Whether this physical transport is counted by the safety registry.
 #endif
 
     std::jthread audioThread;  ///< Audio thread.
@@ -1887,6 +1899,11 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+#ifdef AURORA_SUNSHINE_HOST
+        if (session->safety && !session->safety->streaming.load(std::memory_order_relaxed)) {
+          session->safety->streaming.store(true, std::memory_order_release);
+        }
+#endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
         if (!session->sent_video_frame.load(std::memory_order_relaxed)) {
           session->sent_video_frame.store(true, std::memory_order_release);
@@ -2251,7 +2268,11 @@ namespace stream {
     session->audio.qos = platf::enable_socket_qos(ref->audio_sock.native_handle(), address, session->audio.peer.port(), platf::qos_data_type_e::audio, session->config.audioQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Audio"sv;
+#ifdef AURORA_SUNSHINE_HOST
+    audio::capture(session->mail, session->config.audio, session, session->safety ? session->safety->audio : nullptr);
+#else
     audio::capture(session->mail, session->config.audio, session);
+#endif
   }
 
   namespace session {
@@ -2517,6 +2538,16 @@ namespace stream {
       }
 #endif
 
+#ifdef AURORA_SUNSHINE_HOST
+      if (std::exchange(session.safety_attached, false)) {
+        if (const auto expiry = safety_sessions.detach(session.safety)) {
+          task_pool.pushDelayed([revision = *expiry] {
+            safety_sessions.expire(revision);
+          }, aurora::session_safety::resume_grace);
+        }
+        session.safety.reset();
+      }
+#endif
       BOOST_LOG(debug) << "Session ended"sv;
     }
 
@@ -2569,6 +2600,11 @@ namespace stream {
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
 
+#ifdef AURORA_SUNSHINE_HOST
+      session.safety = safety_sessions.attach(session.client_cert, session.safety_id,
+                                               !session.config.audio.flags[audio::config_t::HOST_AUDIO]);
+      session.safety_attached = true;
+#endif
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
 
@@ -2596,6 +2632,9 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
+#ifdef AURORA_SUNSHINE_HOST
+      session->safety_id = launch_session.aurora_safety_id;
+#endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
       constexpr auto encryption = SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2;
       if (launch_session.rtsp_cipher && !session->client_cert.empty() &&
@@ -2684,3 +2723,15 @@ namespace stream {
     }
   }  // namespace session
 }  // namespace stream
+
+#ifdef AURORA_SUNSHINE_HOST
+namespace rtsp_stream {
+  std::string aurora_session_safety(std::string_view cert, const aurora::session_safety::request_t &request) {
+    return stream::safety_sessions.command(cert, request);
+  }
+
+  void aurora_session_safety_shutdown() {
+    stream::safety_sessions.shutdown();
+  }
+}  // namespace rtsp_stream
+#endif

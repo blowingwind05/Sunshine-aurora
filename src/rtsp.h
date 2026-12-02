@@ -19,7 +19,19 @@
   #include "aurora_video_bitrate.h"
 #endif
 
+#ifdef AURORA_SUNSHINE_HOST
+namespace aurora::session_safety {
+  struct request_t;
+}
+#endif
+
 namespace rtsp_stream {
+#ifdef AURORA_SUNSHINE_HOST
+  /** @brief Apply a verified controller's safety operation for its encrypted session. */
+  std::string aurora_session_safety(std::string_view cert, const aurora::session_safety::request_t &request);
+  /** @brief Complete any deferred final actions on clean host shutdown. */
+  void aurora_session_safety_shutdown();
+#endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   /**
    * @brief Dispatch an HTTPS command to the sole running session owned by the exact TLS certificate.
@@ -84,6 +96,9 @@ namespace rtsp_stream {
     std::string rtsp_url_scheme;  ///< URL scheme selected by the RTSP SETUP flow.
     uint32_t rtsp_iv_counter;  ///< Counter value mixed into encrypted RTSP IVs.
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
+#ifdef AURORA_SUNSHINE_HOST
+    std::string aurora_safety_id;  ///< Logical Aurora session, shared across playback replacements.
+#endif
   };
 
   /**

@@ -70,3 +70,25 @@ TEST_P(AudioTest, TestEncode) {
   timer.join();
   capture.join();
 }
+
+// These lifecycle checks never initialize a platform audio device.
+TEST(AuroraLiveAudioTest, InitialStateDoesNotClaimAnAppliedRoute) {
+  aurora_live_audio_t state;
+  state.requested_muted.store(true);
+  EXPECT_TRUE(state.requested_muted.load());
+  EXPECT_FALSE(state.muted.load());
+  EXPECT_FALSE(state.available.load());
+  EXPECT_FALSE(state.keep_muted_available());
+}
+
+TEST(AuroraLiveAudioTest, FinalizingWithoutAnOutputClearsTheRequest) {
+  aurora_live_audio_t state;
+  state.requested_muted.store(true);
+  state.finish(false);
+  EXPECT_FALSE(state.requested_muted.load());
+  EXPECT_FALSE(state.muted.load());
+  EXPECT_FALSE(state.available.load());
+  EXPECT_FALSE(state.keep_muted_available());
+  state.finish();
+  EXPECT_FALSE(state.muted.load());
+}

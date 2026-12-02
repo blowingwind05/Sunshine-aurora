@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -42,12 +43,19 @@
 #define NTDDI_VERSION NTDDI_WIN10
 #include <Shlwapi.h>
 
+#ifdef AURORA_SUNSHINE_HOST
+  #include <endpointvolume.h>
+  #include <mmdeviceapi.h>
+  #include <wrl/client.h>
+#endif
+
 // local includes
 #include "misc.h"
 #include "nvprefs/nvprefs_interface.h"
 #include "src/entry_handler.h"
 #include "src/globals.h"
 #include "src/logging.h"
+#include "src/platform/aurora_session_safety.h"
 #include "src/platform/common.h"
 #include "src/utility.h"
 #include "utf_utils.h"
@@ -1912,3 +1920,106 @@ namespace platf {
     return {};
   }
 }  // namespace platf
+
+#ifdef AURORA_SUNSHINE_HOST
+namespace platf::aurora_safety {
+  namespace {
+    /**
+     * @brief Verify this process is attached to the active physical console.
+     *
+     * @return True for the active console's interactive window station.
+     */
+    bool is_console_session() {
+      DWORD session = 0;
+      if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0 ||
+          session == MAXDWORD || session != WTSGetActiveConsoleSessionId()) {
+        return false;
+      }
+
+      const auto station = GetProcessWindowStation();
+      USEROBJECTFLAGS flags {};
+      return station && GetUserObjectInformationW(station, UOI_FLAGS, &flags, sizeof(flags), nullptr) &&
+             (flags.dwFlags & WSF_VISIBLE) != 0;
+    }
+
+    /**
+     * @brief Check whether a desktop handle refers to the ordinary user desktop.
+     *
+     * @param desktop Desktop handle within the process's window station.
+     * @return True for the Default desktop.
+     */
+    bool is_default_desktop(HDESK desktop) {
+      WCHAR name[8] {};
+      return desktop && GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), nullptr) &&
+             CompareStringOrdinal(name, -1, L"Default", -1, TRUE) == CSTR_EQUAL;
+    }
+
+    /**
+     * @brief Read or update mute on the console's default WASAPI render endpoint.
+     *
+     * @param requested Desired mute state, or an empty value for a read-only preflight.
+     * @return True when the endpoint can report mute or confirms the requested state.
+     */
+    bool access_output_mute(std::optional<bool> requested) {
+      if (!is_console_session()) {
+        return false;
+      }
+
+      const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+      if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
+        return false;
+      }
+      auto uninitialize = util::fail_guard([com]() {
+        // RPC_E_CHANGED_MODE means this thread already has a different COM apartment.
+        if (SUCCEEDED(com)) {
+          CoUninitialize();
+        }
+      });
+
+      Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices;
+      Microsoft::WRL::ComPtr<IMMDevice> output;
+      Microsoft::WRL::ComPtr<IAudioEndpointVolume> volume;
+      if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(devices.GetAddressOf()))) ||
+          FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, output.GetAddressOf())) ||
+          FAILED(output->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, reinterpret_cast<void **>(volume.GetAddressOf())))) {
+        return false;
+      }
+
+      BOOL muted = FALSE;
+      if (FAILED(volume->GetMute(&muted))) {
+        return false;
+      }
+      if (!requested || (muted != FALSE) == *requested) {
+        return true;
+      }
+      return is_console_session() && SUCCEEDED(volume->SetMute(*requested ? TRUE : FALSE, nullptr)) &&
+             SUCCEEDED(volume->GetMute(&muted)) && (muted != FALSE) == *requested;
+    }
+  }  // namespace
+
+  bool lock_available() {
+    if (!is_console_session() || !is_default_desktop(GetThreadDesktop(GetCurrentThreadId()))) {
+      return false;
+    }
+    const auto input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input) {
+      return false;
+    }
+    const auto available = is_default_desktop(input);
+    CloseDesktop(input);
+    return available;
+  }
+
+  bool lock_desktop() {
+    return lock_available() && LockWorkStation() != FALSE;
+  }
+
+  bool output_mute_available() {
+    return access_output_mute(std::nullopt);
+  }
+
+  bool set_output_muted(bool muted) {
+    return access_output_mute(muted);
+  }
+}  // namespace platf::aurora_safety
+#endif

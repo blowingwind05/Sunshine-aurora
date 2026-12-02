@@ -13,13 +13,20 @@
 #endif
 
 // standard includes
+#include <cstdint>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <memory>
+#include <optional>
+#include <type_traits>
 
 // platform includes
 #include <arpa/inet.h>
 #ifdef AURORA_SUNSHINE_HOST
   #include <ApplicationServices/ApplicationServices.h>
+  #include <Carbon/Carbon.h>
+  #include <CoreAudio/CoreAudio.h>
+  #include <unistd.h>
 #endif
 #include <dlfcn.h>
 #include <Foundation/Foundation.h>
@@ -37,6 +44,7 @@
 #include "misc.h"
 #include "src/entry_handler.h"
 #include "src/logging.h"
+#include "src/platform/aurora_session_safety.h"
 #include "src/platform/common.h"
 
 using namespace std::literals;
@@ -722,3 +730,132 @@ namespace dyn {
     return err;
   }
 }  // namespace dyn
+
+#ifdef AURORA_SUNSHINE_HOST
+namespace platf::aurora_safety {
+  namespace {
+    /**
+     * @brief Own a Core Foundation object returned by a Create or Copy call.
+     */
+    template<class Ref>
+    using cf_ptr = std::unique_ptr<std::remove_pointer_t<Ref>, decltype(&CFRelease)>;
+
+    /**
+     * @brief Check that the caller owns the logged-in GUI session currently on the console.
+     *
+     * @return True for the effective user of the active console session.
+     */
+    bool is_console_session() {
+      const cf_ptr<CFDictionaryRef> session {CGSessionCopyCurrentDictionary(), CFRelease};
+      if (!session || CFDictionaryGetValue(session.get(), kCGSessionOnConsoleKey) != kCFBooleanTrue ||
+          CFDictionaryGetValue(session.get(), kCGSessionLoginDoneKey) != kCFBooleanTrue) {
+        return false;
+      }
+
+      const auto user = static_cast<CFNumberRef>(CFDictionaryGetValue(session.get(), kCGSessionUserIDKey));
+      std::int64_t uid = -1;
+      return user && CFGetTypeID(user) == CFNumberGetTypeID() &&
+             CFNumberGetValue(user, kCFNumberSInt64Type, &uid) && uid == geteuid();
+    }
+
+    /**
+     * @brief HAL property that controls mute for the entire output, without changing gain.
+     */
+    constexpr AudioObjectPropertyAddress output_mute_property {
+      kAudioDevicePropertyMute,
+      kAudioDevicePropertyScopeOutput,
+      kAudioObjectPropertyElementMain,
+    };
+
+    /**
+     * @brief Read the mute state of an output device.
+     *
+     * @param output Output device to query.
+     * @param muted Receives the mute state on success.
+     * @return True when the mute property was read with the expected data size.
+     */
+    bool read_output_mute(AudioDeviceID output, UInt32 &muted) {
+      UInt32 size = sizeof(muted);
+      return AudioObjectGetPropertyData(output, &output_mute_property, 0, nullptr, &size, &muted) == kAudioHardwareNoError &&
+             size == sizeof(muted);
+    }
+
+    /**
+     * @brief Read or update the default Core Audio output's writable master mute.
+     *
+     * @param requested Desired mute state, or an empty value for a read-only preflight.
+     * @return True when the property is usable or confirms the requested state.
+     */
+    bool access_output_mute(std::optional<bool> requested) {
+      if (!is_console_session()) {
+        return false;
+      }
+
+      constexpr AudioObjectPropertyAddress default_output_property {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+      };
+      AudioDeviceID output = kAudioObjectUnknown;
+      UInt32 size = sizeof(output);
+      if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &default_output_property, 0, nullptr, &size, &output) != kAudioHardwareNoError ||
+          size != sizeof(output) || output == kAudioObjectUnknown) {
+        return false;
+      }
+
+      Boolean settable = false;
+      UInt32 muted = 0;
+      if (!AudioObjectHasProperty(output, &output_mute_property) ||
+          AudioObjectIsPropertySettable(output, &output_mute_property, &settable) != kAudioHardwareNoError ||
+          !settable || !read_output_mute(output, muted)) {
+        return false;
+      }
+      if (!requested || (muted != 0) == *requested) {
+        return true;
+      }
+
+      const UInt32 value = *requested;
+      return is_console_session() &&
+             AudioObjectSetPropertyData(output, &output_mute_property, 0, nullptr, sizeof(value), &value) == kAudioHardwareNoError &&
+             read_output_mute(output, muted) && (muted != 0) == *requested;
+    }
+  }  // namespace
+
+  bool lock_available() {
+    return is_console_session() && AXIsProcessTrusted() && CGPreflightPostEventAccess();
+  }
+
+  bool lock_desktop() {
+    if (!lock_available()) {
+      return false;
+    }
+
+    const cf_ptr<CGEventSourceRef> source {CGEventSourceCreate(kCGEventSourceStatePrivate), CFRelease};
+    if (!source) {
+      return false;
+    }
+
+    const cf_ptr<CGEventRef> down {CGEventCreateKeyboardEvent(source.get(), kVK_ANSI_Q, true), CFRelease};
+    const cf_ptr<CGEventRef> up {CGEventCreateKeyboardEvent(source.get(), kVK_ANSI_Q, false), CFRelease};
+    if (!down || !up || !is_console_session()) {
+      return false;
+    }
+
+    // Submit the documented Lock Screen shortcut to this GUI session.
+    constexpr CGEventFlags modifiers = kCGEventFlagMaskControl | kCGEventFlagMaskCommand;
+    CGEventSetFlags(down.get(), modifiers);
+    CGEventSetFlags(up.get(), modifiers);
+    CGEventPost(kCGSessionEventTap, down.get());
+    CGEventPost(kCGSessionEventTap, up.get());
+    return true;
+  }
+
+  bool output_mute_available() {
+    return access_output_mute(std::nullopt);
+  }
+
+  bool set_output_muted(bool muted) {
+    return access_output_mute(muted);
+  }
+}  // namespace platf::aurora_safety
+#endif
