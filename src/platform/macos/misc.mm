@@ -84,7 +84,22 @@ namespace platf {
     return screen_capture_allowed;
   }
 
+  /**
+   * @brief Initialize the macOS platform and request missing permissions at startup.
+   * @return A cleanup guard when screen capture is available, or null otherwise.
+   */
   std::unique_ptr<deinit_t> init() {
+#ifdef AURORA_SUNSHINE_HOST
+    // Queue the asynchronous accessibility request before the screen-capture check can return.
+    if (!AXIsProcessTrusted()) {
+      const void *keys[] = {kAXTrustedCheckOptionPrompt};
+      const void *values[] = {kCFBooleanTrue};
+      if (const auto options = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) {
+        AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
+      }
+    }
+#endif
     // This will generate a warning about CGPreflightScreenCaptureAccess and
     // CGRequestScreenCaptureAccess being unavailable before macOS 10.15, but
     // we have a guard to prevent it from being called on those earlier systems.
@@ -108,16 +123,6 @@ namespace platf {
       return nullptr;
     }
 #pragma clang diagnostic pop
-#ifdef AURORA_SUNSHINE_HOST
-    if (!AXIsProcessTrusted()) {
-      const void *keys[] = {kAXTrustedCheckOptionPrompt};
-      const void *values[] = {kCFBooleanTrue};
-      if (const auto options = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) {
-        AXIsProcessTrustedWithOptions(options);
-        CFRelease(options);
-      }
-    }
-#endif
     // Record that we determined that we have the screen capture permission.
     screen_capture_allowed = true;
     return std::make_unique<deinit_t>();

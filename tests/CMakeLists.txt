@@ -180,6 +180,15 @@ endif ()
 # Standalone fixture programs in tests/scripts own their own entry points.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "/tests/scripts/")
 
+if(APPLE AND AURORA_SUNSHINE_HOST)
+    add_executable(test_aurora_mac_startup_permissions scripts/aurora_mac_startup_permissions_test.cpp)
+    target_compile_options(test_aurora_mac_startup_permissions PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
+    target_compile_definitions(test_aurora_mac_startup_permissions PRIVATE AURORA_SUNSHINE_HOST=1)
+    target_link_options(test_aurora_mac_startup_permissions PRIVATE ${SUNSHINE_LINK_OPTIONS} LINKER:-dead_strip)
+    target_link_libraries(test_aurora_mac_startup_permissions PRIVATE aurora_sunshine_engine)
+    add_test(NAME aurora_mac_startup_permissions COMMAND test_aurora_mac_startup_permissions)
+endif()
+
 set(SUNSHINE_SOURCES
         ${SUNSHINE_TARGET_FILES})
 
