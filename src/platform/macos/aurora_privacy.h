@@ -37,6 +37,12 @@ namespace aurora_privacy {
   bool request_release(const session_ptr &session);
   /** @brief Wait for confirmation that the deliberately released curtain no longer appears on screen. */
   bool wait_released(const session_ptr &session, std::chrono::milliseconds timeout);
+  /**
+   * @brief Queue the saved image or default artwork for the active curtain.
+   * @param reset Whether to clear the custom artwork.
+   * @return True when an update was queued for an active curtain.
+   */
+  bool refresh_artwork(bool reset);
   session_ptr current();
   bool healthy(const session_ptr &session);
   /** @brief Whether a filtered frame has reached the capture queue under still-confirmed coverage. */

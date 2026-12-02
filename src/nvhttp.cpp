@@ -50,6 +50,9 @@
   #include "aurora_session_safety.h"
 #endif
 #include "platform/common.h"
+#if defined(AURORA_SUNSHINE_HOST) && defined(AURORA_MACOS_PRIVACY_PREVIEW)
+  #include "platform/macos/aurora_privacy.h"
+#endif
 #include "process.h"
 #include "rtsp.h"
 #include "system_tray.h"
@@ -2212,6 +2215,7 @@ namespace nvhttp {
     }
 
     std::optional<appearance::result> result;
+    bool live_update = false;
     auto certificate = crypto::x509(identity->first);
     if (certificate) {
       rtsp_stream::aurora_with_privacy_appearance_owner(identity->first, [&] {
@@ -2220,6 +2224,15 @@ namespace nvhttp {
         if (verify_client_certificate(certificate.get()) != nullptr) return;
         const auto &profile = platf::aurora_profile();
         result = get ? appearance::read(profile) : save ? appearance::save(profile, png) : appearance::reset(profile);
+        if (save && result->state != appearance::status::custom) return;
+        if (reset && result->state != appearance::status::default_image) return;
+        if (!get) {
+    #if defined(_WIN32)
+          live_update = display_device::aurora_screensaver_refresh_artwork();
+    #elif defined(AURORA_MACOS_PRIVACY_PREVIEW)
+          live_update = aurora_privacy::refresh_artwork(reset);
+    #endif
+        }
       });
     }
     if (!result) {
@@ -2239,8 +2252,7 @@ namespace nvhttp {
     SimpleWeb::CaseInsensitiveMultimap headers {{"Cache-Control", "private, no-store"}, {"Connection", "close"}};
     if (custom) headers.emplace("ETag", "\"" + result->digest + "\"");
     if (!get) {
-      // The existing renderer keeps its current artwork and coverage until the next activation.
-      headers.emplace("X-Aurora-Privacy-Apply", "next-activation");
+      headers.emplace("X-Aurora-Privacy-Apply", live_update ? "live-update" : "next-activation");
       response->write(StatusCode::success_no_content, headers);
     } else if (custom) {
       headers.emplace("Content-Type", "image/png");

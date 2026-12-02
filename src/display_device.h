@@ -157,6 +157,11 @@ namespace display_device {
   [[nodiscard]] bool aurora_wgc_capture_selected();
   void aurora_try_wgc_for_auto_capture(bool enabled);
   [[nodiscard]] bool aurora_screensaver_active();
+  /**
+   * @brief Queue an artwork refresh for the active standard Windows curtain.
+   * @return True when the active curtain accepts a live refresh.
+   */
+  [[nodiscard]] bool aurora_screensaver_refresh_artwork();
   [[nodiscard]] bool aurora_screensaver_acquire();
   void aurora_screensaver_release();
 #endif

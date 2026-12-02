@@ -54,6 +54,7 @@ namespace aurora_privacy {
 
     // Read and mutate these only on the AppKit main thread.
     NSWindow *curtain;
+    NSView *curtain_artwork;
     std::weak_ptr<session_t> curtain_session;
     uint64_t curtain_generation {};
     bool observing_display_changes = false;
@@ -151,6 +152,7 @@ namespace aurora_privacy {
       if (curtain_generation == generation) {
         [curtain orderOut:nil];
         curtain = nil;
+        curtain_artwork = nil;
         curtain_session.reset();
         curtain_generation = 0;
       }
@@ -173,21 +175,37 @@ namespace aurora_privacy {
     /**
      * @brief Load optional artwork off the AppKit thread and install it on the owning curtain.
      * @param generation The curtain generation that requested the artwork.
+     * @param reset Whether to clear the custom artwork and show the standard curtain.
      */
-    void load_curtain_artwork(uint64_t generation) {
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    void load_curtain_artwork(uint64_t generation, bool reset = false) {
+      // Keep UI updates in request order even when one image takes longer to decode.
+      static dispatch_queue_t artwork_queue = dispatch_queue_create_with_target(
+        "org.aurora.privacy-artwork", DISPATCH_QUEUE_SERIAL, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+      dispatch_async(artwork_queue, ^{
         @autoreleasepool {
-          const auto image = load_artwork(platf::aurora_profile());
-          if (!image) {
+          const auto image = reset ? nullptr : load_artwork(platf::aurora_profile());
+          if (!image && !reset) {
             return;
           }
           dispatch_async(dispatch_get_main_queue(), ^{
             if (const auto session = curtain_session.lock();
                 curtain_generation == generation && session && session->lifetime.valid() && curtain.isVisible) {
               NSView *content = curtain.contentView;
-              [content addSubview:create_artwork_view(content.bounds, image)];
+              if (image) {
+                NSView *replacement = create_artwork_view(content.bounds, image);
+                if (curtain_artwork) {
+                  [content replaceSubview:curtain_artwork with:replacement];
+                } else {
+                  [content addSubview:replacement];
+                }
+                curtain_artwork = replacement;
+              } else {
+                [curtain_artwork removeFromSuperview];
+                curtain_artwork = nil;
+                [content setNeedsDisplay:YES];
+              }
             }
-            CGImageRelease(image);
+            if (image) CGImageRelease(image);
           });
         }
       });
@@ -445,6 +463,13 @@ namespace aurora_privacy {
   bool wait_released(const session_ptr &session, std::chrono::milliseconds timeout) {
     return session && session->lifetime.release_requested() &&
            session->removal.wait_for(timeout) == std::future_status::ready && session->removal.get();
+  }
+
+  bool refresh_artwork(bool reset) {
+    const auto session = current();
+    if (!session || !session->lifetime.valid()) return false;
+    load_curtain_artwork(session->generation, reset);
+    return true;
   }
 
   session_ptr current() {

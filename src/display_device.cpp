@@ -1097,7 +1097,7 @@ namespace display_device {
       return monitors;
     }
 
-    /** @brief Paint one native curtain using the worker's immutable artwork snapshot. */
+    /** @brief Paint one native curtain using the artwork owned by its UI worker. */
     LRESULT CALLBACK curtain_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
       if (message == WM_NCCREATE) {
         const auto create = reinterpret_cast<const CREATESTRUCTW *>(lparam);
@@ -1108,9 +1108,9 @@ namespace display_device {
         const auto dc = BeginPaint(window, &paint);
         RECT bounds {};
         GetClientRect(window, &bounds);
-        const auto image = reinterpret_cast<const aurora::host::PrivacyScreensaverImage *>(
+        const auto image = reinterpret_cast<const std::optional<aurora::host::PrivacyScreensaverImage> *>(
           GetWindowLongPtrW(window, GWLP_USERDATA));
-        if (!image || !image->paint(dc, bounds)) {
+        if (!image || !*image || !(*image)->paint(dc, bounds)) {
           FillRect(dc, &bounds, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
           SetBkMode(dc, TRANSPARENT);
           SetTextColor(dc, RGB(188, 203, 222));
@@ -1135,6 +1135,7 @@ namespace display_device {
       std::mutex mutex;
       unsigned sessions = 0;
       std::atomic<bool> visible = false;
+      std::atomic<unsigned> artwork_revision = 0;  ///< Redraw requests for the standard curtain worker.
       std::jthread worker;
       std::unique_ptr<aurora::host::PrivacyTestOverlay> test_overlay;
 
@@ -1169,7 +1170,9 @@ namespace display_device {
           return;
         }
         const auto unregister = util::fail_guard([&] { UnregisterClassW(curtain_class, instance); });
-        auto image = aurora::host::PrivacyScreensaverImage::load(platf::aurora_profile());
+        const auto &profile = platf::aurora_profile();
+        auto artwork_revision = curtain.artwork_revision.load();
+        auto image = aurora::host::PrivacyScreensaverImage::load(profile);
         std::vector<HWND> windows;
         windows.reserve(monitors->size());
         const auto close_windows = util::fail_guard([&] {
@@ -1181,7 +1184,7 @@ namespace display_device {
           const auto &rect = monitor.rectangle;
           const auto window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, curtain_class,
             L"Aurora Privacy Screen", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left,
-            rect.bottom - rect.top, nullptr, nullptr, instance, image ? &*image : nullptr);
+            rect.bottom - rect.top, nullptr, nullptr, instance, &image);
           if (!window) {
             BOOST_LOG(warning) << "Aurora could not create a privacy screen window: " << GetLastError();
             return;
@@ -1234,6 +1237,16 @@ namespace display_device {
                      return a.source == b.source && EqualRect(&a.rectangle, &b.rectangle);
                    });
           }
+          const auto requested_revision = curtain.artwork_revision.load();
+          if (!lost && requested_revision != artwork_revision) {
+            artwork_revision = requested_revision;
+            auto replacement = aurora::host::PrivacyScreensaverImage::load(profile);
+            std::error_code error;
+            if (replacement || (!std::filesystem::exists(profile / "privacy-screensaver.png", error) && !error)) {
+              image = std::move(replacement);
+              for (const auto window : windows) InvalidateRect(window, nullptr, FALSE);
+            }
+          }
           if (lost) {
             // Let RTSP end capture before removing the remaining curtains.
             curtain.visible = false;
@@ -1264,6 +1277,13 @@ namespace display_device {
   bool aurora_screensaver_active() {
     std::lock_guard lock {curtain.mutex};
     return curtain.covered();
+  }
+
+  bool aurora_screensaver_refresh_artwork() {
+    std::lock_guard lock {curtain.mutex};
+    if (!curtain.sessions || curtain.test_overlay || !curtain.visible.load()) return false;
+    ++curtain.artwork_revision;
+    return true;
   }
 
   bool aurora_screensaver_acquire() {
