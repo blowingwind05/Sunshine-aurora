@@ -74,6 +74,9 @@ namespace platf {
 
   namespace {
     auto screen_capture_allowed = std::atomic<bool> {false};
+#ifdef AURORA_SUNSHINE_HOST
+    bool retry_screen_capture_after_accessibility = false;  ///< Handed from platform initialization to the host task pool.
+#endif
   }  // namespace
 
   // Return whether screen capture is allowed for this process.
@@ -90,8 +93,10 @@ namespace platf {
    */
   std::unique_ptr<deinit_t> init() {
 #ifdef AURORA_SUNSHINE_HOST
+    const bool accessibility_missing = !AXIsProcessTrusted();
+    retry_screen_capture_after_accessibility = false;
     // Queue the asynchronous accessibility request before the screen-capture check can return.
-    if (!AXIsProcessTrusted()) {
+    if (accessibility_missing) {
       const void *keys[] = {kAXTrustedCheckOptionPrompt};
       const void *values[] = {kCFBooleanTrue};
       if (const auto options = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) {
@@ -119,6 +124,9 @@ namespace platf {
         CGPreflightScreenCaptureAccess != nullptr && CGRequestScreenCaptureAccess != nullptr && !CGPreflightScreenCaptureAccess()) {
       BOOST_LOG(error) << "No screen capture permission!"sv;
       BOOST_LOG(error) << "Please activate it in 'System Preferences' -> 'Privacy' -> 'Screen Recording'"sv;
+#ifdef AURORA_SUNSHINE_HOST
+      retry_screen_capture_after_accessibility = accessibility_missing;
+#endif
       CGRequestScreenCaptureAccess();
       return nullptr;
     }
@@ -129,6 +137,19 @@ namespace platf {
   }
 
 #ifdef AURORA_SUNSHINE_HOST
+  bool poll_startup_screen_capture_permission() {
+    if (!retry_screen_capture_after_accessibility) return false;
+    if (!AXIsProcessTrusted()) return true;
+
+    retry_screen_capture_after_accessibility = false;
+    // macOS can present only the accessibility prompt when both requests arrive together.
+    if (!CGPreflightScreenCaptureAccess()) {
+      BOOST_LOG(info) << "Requesting screen capture again after accessibility was granted"sv;
+      CGRequestScreenCaptureAccess();
+    }
+    return false;
+  }
+
   /** @brief Return the managed profile cached before the bootstrap clears the environment. */
   const fs::path &aurora_profile() {
     static const auto profile = [] {

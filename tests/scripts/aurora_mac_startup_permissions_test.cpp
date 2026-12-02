@@ -9,6 +9,7 @@
 #include <string>
 
 #include "src/platform/common.h"
+#include "src/platform/macos/misc.h"
 
 namespace {
   bool accessibility_granted {};
@@ -52,6 +53,29 @@ int main() {
         std::cerr << "Expected permission requests '" << expected << "', got '" << requests << "'\n";
         return 1;
       }
+      const bool awaiting_accessibility = !screen && !accessibility;
+      if (platf::poll_startup_screen_capture_permission() != awaiting_accessibility || requests != expected) {
+        std::cerr << "Retried screen capture before the accessibility grant\n";
+        return 1;
+      }
+      accessibility_granted = true;
+      const auto after_grant = awaiting_accessibility ? expected + "S" : expected;
+      if (platf::poll_startup_screen_capture_permission() || requests != after_grant ||
+          platf::poll_startup_screen_capture_permission() || requests != after_grant) {
+        std::cerr << "Expected exactly one follow-up request after the accessibility grant\n";
+        return 1;
+      }
     }
+  }
+
+  accessibility_granted = false;
+  screen_capture_granted = false;
+  requests.clear();
+  const auto platform = platf::init();
+  accessibility_granted = true;
+  screen_capture_granted = true;
+  if (platform || platf::poll_startup_screen_capture_permission() || requests != "AS") {
+    std::cerr << "Retried screen capture even though both permissions had been granted\n";
+    return 1;
   }
 }
