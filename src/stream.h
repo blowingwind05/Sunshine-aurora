@@ -117,6 +117,14 @@ namespace stream {
     /** @brief Whether the active Aurora display disappeared or a capture switch timed out. */
     bool aurora_display_failed(const session_t &session);
 #endif
+#if defined(AURORA_MACOS_PRIVACY_PREVIEW)
+    /** @brief Whether the stream owns a curtain, including while starting or stopping capture. */
+    bool aurora_mac_privacy_owned(const session_t &session);
+    /** @brief Whether the stream owns a curtain and the protected capture can continue. */
+    bool aurora_mac_privacy_healthy(const session_t &session);
+    /** @brief Apply an authenticated command under the RTSP registry lock. */
+    std::string_view aurora_mac_session_privacy(session_t &session, rtsp_stream::aurora_privacy_action action);
+#endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     /** @brief Return the bitrate controller for a live, encrypted, video-producing session. */
     aurora::video_bitrate::control_t *live_bitrate(session_t &session);

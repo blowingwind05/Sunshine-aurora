@@ -161,10 +161,8 @@ constexpr bool tray_is_enabled = false;
  */
 void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) {
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-  if (config::aurora_privacy_screensaver) {
-    aurora_privacy::run_main_loop([&]() { return shutdown_event->peek(); });
-    return;
-  }
+  aurora_privacy::run_main_loop([&]() { return shutdown_event->peek(); });
+  return;
 #endif
   bool run_loop = false;
 

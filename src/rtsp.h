@@ -52,10 +52,14 @@ namespace rtsp_stream {
    */
   bool aurora_with_privacy_appearance_owner(std::string_view cert, const std::function<void()> &operation);
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
+  /** @brief Supported privacy operations for the verified owner of a running stream. */
   enum class aurora_privacy_action { status, on, off, display_off };
+  /** @brief Query or change the privacy state of the stream owned by the paired certificate. */
   std::string_view aurora_session_privacy(std::string_view cert, aurora_privacy_action action);
+#endif
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Handle a bitrate request for the verified certificate's active session. */
   std::string aurora_session_bitrate(std::string_view cert, const aurora::video_bitrate::request_t &request);
 #endif

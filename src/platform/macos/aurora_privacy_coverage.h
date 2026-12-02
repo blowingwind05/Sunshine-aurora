@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +14,37 @@ namespace aurora_privacy::coverage {
   using clock = std::chrono::steady_clock;  ///< Clock for the most recent WindowServer confirmation.
   inline constexpr auto snapshot_interval = std::chrono::milliseconds {100};  ///< Minimum interval between routine snapshots.
   inline constexpr auto confirmation_timeout = 4 * snapshot_interval;  ///< Maximum age of a confirmation while delivering video.
+
+  /** @brief Prevent unexpected coverage loss from becoming an ordinary capture transition. */
+  class capture_lifetime {
+  public:
+    /** @brief Whether protected frames may still be delivered. */
+    bool valid() const {
+      return state == phase::active;
+    }
+
+    /** @brief Permanently invalidate coverage unless the owner already requested release. */
+    bool invalidate() {
+      auto active = phase::active;
+      return state.compare_exchange_strong(active, phase::lost);
+    }
+
+    /** @brief Claim a deliberate release only from the active state. */
+    bool request_release() {
+      auto active = phase::active;
+      return state.compare_exchange_strong(active, phase::ending);
+    }
+
+    /** @brief Whether an authorized release can wait for window removal. */
+    bool release_requested() const {
+      return state == phase::ending;
+    }
+
+  private:
+    /** @brief Mutually exclusive outcomes of ending protection. */
+    enum class phase { active, lost, ending };
+    std::atomic<phase> state {phase::active};
+  };
 
   /** @brief Rectangle in global Quartz screen coordinates. */
   struct rect_t {

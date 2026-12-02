@@ -19,14 +19,6 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
   BOOL _streamFailed;
 }
 
-- (instancetype)initWithFilter:(SCContentFilter *)filter
-                         width:(int)width
-                        height:(int)height
-                     frameRate:(int)frameRate {
-  return [self initWithFilter:filter width:width height:height frameRate:frameRate
-                  pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange showsCursor:YES];
-}
-
 - (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
                             width:(int)width
                            height:(int)height
@@ -77,8 +69,12 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
 }
 
 - (BOOL)start {
+  return [self startWithin:3 * NSEC_PER_SEC];
+}
+
+- (BOOL)startWithin:(int64_t)timeout_ns {
   SCStream *stream = _stream;
-  if (!stream || ![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:nullptr]) {
+  if (timeout_ns <= 0 || !stream || ![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:nullptr]) {
     return NO;
   }
 
@@ -95,7 +91,7 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
     }
     dispatch_semaphore_signal(started);
   }];
-  if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+  if (dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, timeout_ns)) != 0) {
     [self stop];
     return NO;
   }

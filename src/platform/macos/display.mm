@@ -439,6 +439,9 @@ namespace platf {
 
     capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *) override {
       const auto should_reinit = [] {
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+        if (aurora_privacy::current()) return true;
+#endif
 #ifdef AURORA_SUNSHINE_HOST
         return static_cast<bool>(current_exact_target());
 #else
@@ -822,6 +825,9 @@ namespace platf {
       av_image.pixel_buffer.reset();
       av_image.sample_buffer = std::make_shared<av_sample_buf_t>(sample);
       av_image.pixel_buffer = std::move(pixel_buffer);
+      // This exact built-in filter excludes other displays, including staged virtual outputs.
+      av_image.source_display_id = aurora_privacy::display_id(privacy);
+      av_image.ordinary_display_source = true;
       out.width = width;
       out.height = height;
       out.row_pitch = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(image, 0));
@@ -831,25 +837,33 @@ namespace platf {
     }
 
     capture_e capture(const push_captured_image_cb_t &push_image, const pull_free_image_cb_t &pull_image, bool *) override {
+      bool first = true;
       while (aurora_privacy::healthy(privacy)) {
-        auto sample = aurora_privacy::copy_frame(privacy, 50ms);
+        auto sample = std::exchange(first, false) ? aurora_privacy::copy_first_frame(privacy) : aurora_privacy::copy_frame(privacy, 50ms);
         auto release_sample = util::fail_guard([sample]() {
           if (sample) CFRelease(sample);
         });
         if (!aurora_privacy::healthy(privacy)) {
           break;
         }
+        if (!sample) {
+          if (!push_image({}, false)) return capture_e::ok;
+          continue;
+        }
         std::shared_ptr<img_t> image;
         if (!pull_image(image)) {
           return capture_e::ok;
         }
-        if (!aurora_privacy::healthy(privacy) || (sample && use_sample(sample, *image) != 0)) {
+        if (!aurora_privacy::healthy(privacy) || use_sample(sample, *image) != 0) {
           break;
         }
-        if (!push_image(std::move(image), sample != nullptr)) {
+        if (!push_image(std::move(image), true)) {
           return capture_e::ok;
         }
+        aurora_privacy::confirm_capture(privacy);
       }
+      // Only an explicit release that removed the curtain can select ordinary capture again.
+      if (aurora_privacy::wait_released(privacy, 1s)) return capture_e::reinit;
       return capture_e::error;
     }
 
@@ -902,6 +916,9 @@ namespace platf {
 
 #ifdef AURORA_SUNSHINE_HOST
     if (display_name == exact_capture_name) {
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      if (aurora_privacy::current()) return nullptr;
+  #endif
       const auto pinned = current_exact_target();
       if (!pinned) {
         return nullptr;
@@ -922,10 +939,6 @@ namespace platf {
 
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
     if (auto privacy = aurora_privacy::current()) {
-      if (config.aurora_client_cursor) {
-        BOOST_LOG(warning) << "The negotiated Aurora cursor mode is unavailable in privacy preview capture";
-        return nullptr;
-      }
       if (hwdevice_type != mem_type_e::videotoolbox || !aurora_privacy::healthy(privacy)) {
         return nullptr;
       }

@@ -518,7 +518,8 @@ namespace stream {
 #endif
 
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-    aurora_privacy::session_ptr privacy;
+    aurora_privacy::session_ptr privacy;  ///< Held until streaming has stopped or explicit release is confirmed.
+    std::atomic<bool> owns_privacy_curtain {false};  ///< Blocks overlapping session admission while the curtain is in use.
 #endif
 
 #ifdef AURORA_SUNSHINE_HOST
@@ -589,11 +590,13 @@ namespace stream {
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
     bool encrypted_rtsp = false;
+    std::atomic<bool> sent_video_frame = false;
+#endif
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     bool owns_privacy_screen = false;  ///< Accessed under the RTSP session list lock.
     std::string privacy_display;  ///< Virtual output held under the RTSP session list lock.
-    std::atomic<bool> sent_video_frame = false;
 #endif
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
 
@@ -1904,11 +1907,12 @@ namespace stream {
           session->safety->streaming.store(true, std::memory_order_release);
         }
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
         if (!session->sent_video_frame.load(std::memory_order_relaxed)) {
           session->sent_video_frame.store(true, std::memory_order_release);
         }
-#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#endif
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
         if (display_frame_sent && packet->display_generation) {
           display_capture.video_sent(packet->source_display_id, packet->display_generation,
             static_cast<std::uint32_t>(packet->frame_index()), real_display_idr);
@@ -2362,6 +2366,65 @@ namespace stream {
     }
 #endif
 
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+    bool aurora_mac_privacy_owned(const session_t &session) {
+      return session.owns_privacy_curtain.load(std::memory_order_acquire);
+    }
+
+    bool aurora_mac_privacy_healthy(const session_t &session) {
+      return session.privacy && aurora_privacy::healthy(session.privacy);
+    }
+
+    std::string_view aurora_mac_session_privacy(session_t &session, rtsp_stream::aurora_privacy_action action) {
+      using action_t = rtsp_stream::aurora_privacy_action;
+      const auto is_current = [&] {
+        return session.state.load(std::memory_order_acquire) == state_e::RUNNING &&
+               nvhttp::aurora_session_display_client_authorized(session.client_cert);
+      };
+      if (!session.encrypted_rtsp || !session.sent_video_frame.load(std::memory_order_acquire) || !is_current()) {
+        return "unavailable";
+      }
+
+      if (session.privacy) {
+        if (!aurora_privacy::capture_ready(session.privacy)) return "unavailable";
+        if (action != action_t::off) return "on";
+        if (!aurora_privacy::request_release(session.privacy) ||
+            !aurora_privacy::wait_released(session.privacy, 1500ms) || !is_current()) {
+          stop(session);
+          return "unavailable";
+        }
+        session.privacy.reset();
+        session.owns_privacy_curtain.store(false, std::memory_order_release);
+        return "off";
+      }
+
+      const auto &monitor = session.config.monitor;
+      if (aurora_display_exclusive(session) || monitor.dynamicRange || monitor.chromaSamplingType ||
+          !video::aurora_uses_videotoolbox() || !aurora_privacy::supported(config::video.output_name)) {
+        return action == action_t::status ? "unsupported" : "off";
+      }
+      if (action != action_t::on) return "off";
+
+      session.owns_privacy_curtain.store(true, std::memory_order_release);
+      session.privacy = aurora_privacy::begin(config::video.output_name, monitor.width, monitor.height,
+        monitor.framerate, !monitor.aurora_client_cursor, 5s);
+      if (!session.privacy) {
+        session.owns_privacy_curtain.store(false, std::memory_order_release);
+        return is_current() ? "off" : "unavailable";
+      }
+
+      const auto deadline = std::chrono::steady_clock::now() + 2s;
+      while (std::chrono::steady_clock::now() < deadline && state(session) == state_e::RUNNING &&
+             aurora_mac_privacy_healthy(session)) {
+        if (aurora_privacy::capture_ready(session.privacy) && is_current()) return "on";
+        std::this_thread::sleep_for(20ms);
+      }
+      // Once armed, a failed transition must stop the stream before removing the curtain.
+      stop(session);
+      return "unavailable";
+    }
+#endif
+
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     aurora::video_bitrate::control_t *live_bitrate(session_t &session) {
       return session.video.bitrate && session.encrypted_rtsp &&
@@ -2485,6 +2548,7 @@ namespace stream {
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
       aurora_privacy::end(session.privacy);
       session.privacy.reset();
+      session.owns_privacy_curtain.store(false, std::memory_order_release);
 #endif
       BOOST_LOG(debug) << "Waiting for audio to end..."sv;
       session.audioThread.join();
@@ -2571,8 +2635,11 @@ namespace stream {
           BOOST_LOG(error) << "Aurora privacy needs a paired client and an SDR 4:2:0 VideoToolbox stream"sv;
           return -1;
         }
-        session.privacy = aurora_privacy::begin(config::video.output_name, monitor.width, monitor.height, monitor.framerate);
+        session.owns_privacy_curtain.store(true, std::memory_order_release);
+        session.privacy = aurora_privacy::begin(config::video.output_name, monitor.width, monitor.height,
+          monitor.framerate, !monitor.aurora_client_cursor);
         if (!session.privacy) {
+          session.owns_privacy_curtain.store(false, std::memory_order_release);
           BOOST_LOG(error) << "Aurora privacy could not confirm the local curtain and filtered capture"sv;
           return -1;
         }
@@ -2645,8 +2712,10 @@ namespace stream {
           !config.monitor.chromaSamplingType && video::aurora_uses_videotoolbox();
       }
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
       session->encrypted_rtsp = launch_session.rtsp_cipher.has_value();
+#endif
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       if (session->encrypted_rtsp && !session->client_cert.empty() && config.live_bitrate) {
         if (auto token = new_video_bitrate_token(); !token.empty()) {
           session->video.bitrate.emplace(std::move(token), *config.live_bitrate);

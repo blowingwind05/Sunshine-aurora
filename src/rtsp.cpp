@@ -36,6 +36,9 @@ extern "C" {
 #include "sync.h"
 #include "utility.h"
 #include "video.h"
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+  #include "src/platform/macos/aurora_privacy.h"
+#endif
 
 namespace asio = boost::asio;
 
@@ -747,6 +750,12 @@ namespace rtsp_stream {
             return stream::session::aurora_privacy_owned(*slot) || stream::session::aurora_displays_owned(*slot);
           })) return insert_result::privacy_conflict;
 #elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      if (aurora_privacy::current() || (!_session_slots->empty() && config::aurora_privacy_screensaver) ||
+          std::ranges::any_of(*_session_slots, [](const auto &slot) {
+            return stream::session::aurora_mac_privacy_owned(*slot);
+          })) return insert_result::privacy_conflict;
+  #endif
       if (std::ranges::any_of(*_session_slots, [](const auto &slot) {
             return stream::session::aurora_display_exclusive(*slot);
           })) return insert_result::display_conflict;
@@ -772,9 +781,22 @@ namespace rtsp_stream {
       }
       auto &slot = **_session_slots->begin();
       if (client_cert(slot) != cert) return aurora::session_display::result {aurora::session_display::status::denied};
-      return aurora_display_command(slot, request, [&] {
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      const bool privacy = aurora_mac_privacy_owned(slot);
+      if (privacy && request.action != aurora::session_display::operation::list) {
+        return aurora::session_display::result {aurora::session_display::status::busy};
+      }
+  #endif
+      auto result = aurora_display_command(slot, request, [&] {
         return state(slot) == state_e::RUNNING && authorize();
       });
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      if (privacy) {
+        result.can_create = false;
+        result.can_select = false;
+      }
+  #endif
+      return result;
     }
 
     /** @brief Stop a controlled capture if its active lease or certificate authorization disappears. */
@@ -782,12 +804,32 @@ namespace rtsp_stream {
       using namespace stream::session;
       auto lock = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        if (state(*slot) != state_e::RUNNING || !aurora_display_exclusive(*slot)) continue;
+        if (state(*slot) != state_e::RUNNING) continue;
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+        if (aurora_mac_privacy_owned(*slot) &&
+            (!aurora_mac_privacy_healthy(*slot) || !nvhttp::aurora_session_display_client_authorized(client_cert(*slot)))) {
+          BOOST_LOG(warning) << "Aurora macOS privacy lost coverage or authorization; ending its stream";
+          stream::session::stop(*slot);
+          continue;
+        }
+  #endif
+        if (!aurora_display_exclusive(*slot)) continue;
         if (aurora_display_failed(*slot) || !nvhttp::aurora_session_display_client_authorized(client_cert(*slot))) {
           BOOST_LOG(warning) << "Aurora session display lost its target, switch confirmation or authorization; ending its stream";
           stream::session::stop(*slot);
         }
       }
+    }
+#endif
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+    /** @brief Serialize Mac curtain control with capture admission and display switching. */
+    std::string_view session_privacy(std::string_view cert, aurora_privacy_action action) {
+      using namespace stream::session;
+      auto lock = _session_slots.lock();
+      if (cert.empty() || _session_slots->size() != 1) return "unavailable";
+      auto &slot = **_session_slots->begin();
+      if (client_cert(slot) != cert) return "unavailable";
+      return aurora_mac_session_privacy(slot, action);
     }
 #endif
 
@@ -963,11 +1005,13 @@ namespace rtsp_stream {
   }
 #endif
 
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
   std::string_view aurora_session_privacy(std::string_view cert, aurora_privacy_action action) {
     return server.session_privacy(cert, action);
   }
+#endif
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   std::string aurora_session_bitrate(std::string_view cert, const aurora::video_bitrate::request_t &request) {
     return server.session_bitrate(cert, request);
   }

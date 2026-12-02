@@ -1460,8 +1460,11 @@ namespace nvhttp {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     tree.put("root.AuroraPower", 1);
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
     tree.put("root.AuroraSessionPrivacy", 1);
+#endif
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+    tree.put("root.AuroraSessionPrivacyDisplayOff", 0);
 #endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     if (!config::aurora_privacy_screensaver) {
@@ -2252,7 +2255,8 @@ namespace nvhttp {
   }
 #endif
 
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
+  /** @brief Query or change the privacy state for the exact verified TLS peer's active session. */
   void aurora_session_privacy(https_server_t &server, resp_https_t response, req_https_t request) {
     using action_t = rtsp_stream::aurora_privacy_action;
     const auto &query = request->query_string;
@@ -2271,7 +2275,9 @@ namespace nvhttp {
     }
     aurora_text_response(response, SimpleWeb::StatusCode::success_ok, rtsp_stream::aurora_session_privacy(identity->first, *action));
   }
+#endif
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Handle Aurora's paired, per-session bitrate POST. */
   void aurora_video_bitrate(https_server_t &server, resp_https_t response, req_https_t request) {
     const auto identity = aurora_verified_peer(server, *request);
@@ -2495,13 +2501,15 @@ namespace nvhttp {
     // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
     https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
     https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
       aurora_session_privacy(https_server, resp, req);
     };
     https_server.resource["^/aurora-session-privacy$"]["GET"] = [](resp_https_t resp, req_https_t) {
       aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
     };
+#endif
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
       aurora_video_bitrate(https_server, resp, req);
     };

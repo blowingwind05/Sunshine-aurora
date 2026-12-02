@@ -14,13 +14,17 @@
 - (instancetype)initWithFilter:(SCContentFilter *)filter
                          width:(int)width
                         height:(int)height
-                     frameRate:(int)frameRate;
+                     frameRate:(int)frameRate
+                   pixelFormat:(OSType)pixelFormat
+                   showsCursor:(BOOL)showsCursor;
 - (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
                             width:(int)width
                            height:(int)height
                         frameRate:(int)frameRate
                       pixelFormat:(OSType)pixelFormat;
 - (BOOL)start;
+/** @brief Start capture with a caller-supplied timeout in nanoseconds. */
+- (BOOL)startWithin:(int64_t)timeout_ns;
 - (void)stop;
 - (BOOL)failed;
 - (CMSampleBufferRef)copyLatestSampleBufferWaiting:(int64_t)timeout_ns CF_RETURNS_RETAINED;
