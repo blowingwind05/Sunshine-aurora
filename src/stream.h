@@ -21,6 +21,12 @@
   #include "aurora_video_bitrate.h"
 #endif
 
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+namespace rtsp_stream {
+  enum class aurora_privacy_action;
+}
+#endif
+
 namespace stream {
   constexpr auto VIDEO_STREAM_PORT = 9;  ///< GameStream base-port offset used for the video UDP stream.
   constexpr auto CONTROL_PORT = 10;  ///< GameStream base-port offset used for the control channel.
