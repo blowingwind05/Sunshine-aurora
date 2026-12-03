@@ -42,6 +42,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 #include "src/config.h"
 #ifdef AURORA_SUNSHINE_HOST
   #include "src/aurora_capture_geometry.h"
+  #include "src/platform/windows/aurora_capture_desktop.h"
   #include "src/platform/windows/aurora_session_displays.h"
 #endif
 #include "src/display_device.h"
@@ -78,6 +79,21 @@ namespace platf::dxgi {
   namespace bp = boost::process::v1;
 
   /**
+   * @brief Open a DXGI duplication on the active desktop.
+   * @param create Returns the result of creating the DXGI duplication.
+   * @return The duplication or desktop binding status.
+   */
+  template<class Create>
+  HRESULT duplicate_on_input_desktop(Create create) {
+#ifdef AURORA_SUNSHINE_HOST
+    return capture_desktop::on_input_desktop(std::move(create));
+#else
+    syncThreadDesktop();
+    return create();
+#endif
+  }
+
+  /**
    * DDAPI-specific initialization goes here.
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
@@ -101,10 +117,9 @@ namespace platf::dxgi {
 
         // We try this twice, in case we still get an error on reinitialization
         for (int x = 0; x < 2; ++x) {
-          // Ensure we can duplicate the current display
-          syncThreadDesktop();
-
-          status = output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
+          status = duplicate_on_input_desktop([&] {
+            return output5->DuplicateOutput1((IUnknown *) display->device.get(), 0, supported_formats.size(), supported_formats.data(), &dup);
+          });
           if (SUCCEEDED(status)) {
             break;
           }
@@ -129,10 +144,9 @@ namespace platf::dxgi {
         }
 
         for (int x = 0; x < 2; ++x) {
-          // Ensure we can duplicate the current display
-          syncThreadDesktop();
-
-          status = output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
+          status = duplicate_on_input_desktop([&] {
+            return output1->DuplicateOutput((IUnknown *) display->device.get(), &dup);
+          });
           if (SUCCEEDED(status)) {
             break;
           }
@@ -428,14 +442,9 @@ namespace platf::dxgi {
     for (int x = 0; x < 2; ++x) {
       dup_t dup;
 
-      // Only resynchronize the thread desktop when not enumerating displays.
-      // During enumeration, the caller will do this only once to ensure
-      // a consistent view of available outputs.
-      if (!enumeration_only) {
-        syncThreadDesktop();
-      }
-
-      status = output1->DuplicateOutput((IUnknown *) device.get(), &dup);
+      const auto duplicate = [&] { return output1->DuplicateOutput((IUnknown *) device.get(), &dup); };
+      // Enumeration already runs on a single bound desktop for every output.
+      status = enumeration_only ? duplicate() : duplicate_on_input_desktop(duplicate);
       if (SUCCEEDED(status)) {
         return true;
       }
@@ -1088,25 +1097,18 @@ namespace platf {
     return nullptr;
   }
 
-  std::vector<std::string> display_names(mem_type_e) {
-    std::vector<std::string> display_names;
-
-    HRESULT status;
-
+  /**
+   * @brief Enumerate capturable outputs on the calling thread's desktop.
+   * @param display_names Receives the names of outputs where DXGI duplication succeeded.
+   * @return DXGI factory status.
+   */
+  static HRESULT enumerate_capture_displays(std::vector<std::string> &display_names) {
     BOOST_LOG(debug) << "Detecting monitors..."sv;
-
-    // We sync the thread desktop once before we start the enumeration process
-    // to ensure test_dxgi_duplication() returns consistent results for all GPUs
-    // even if the current desktop changes during our enumeration process.
-    // It is critical that we either fully succeed in enumeration or fully fail,
-    // otherwise it can lead to the capture code switching monitors unexpectedly.
-    syncThreadDesktop();
-
     dxgi::factory1_t factory;
-    status = CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory);
+    const auto status = CreateDXGIFactory1(IID_IDXGIFactory1, (void **) &factory);
     if (FAILED(status)) {
       BOOST_LOG(error) << "Failed to create DXGIFactory1 [0x"sv << util::hex(status).to_string_view() << ']';
-      return {};
+      return status;
     }
 
     dxgi::adapter_t::pointer adapter_p;
@@ -1152,7 +1154,25 @@ namespace platf {
       }
     }
 
-    return display_names;
+    return S_OK;
+  }
+
+  /**
+   * @brief List capturable outputs while keeping enumeration on one desktop.
+   * @return Available output names, or an empty list when the desktop is unavailable.
+   */
+  std::vector<std::string> display_names(mem_type_e) {
+    std::vector<std::string> names;
+#ifdef AURORA_SUNSHINE_HOST
+    const auto status = capture_desktop::on_input_desktop([&] { return enumerate_capture_displays(names); });
+    if (FAILED(status)) {
+      print_status("Capture desktop unavailable while enumerating monitors"sv, status);
+    }
+#else
+    syncThreadDesktop();
+    enumerate_capture_displays(names);
+#endif
+    return names;
   }
 
 #ifdef AURORA_SUNSHINE_HOST
