@@ -2351,7 +2351,7 @@ namespace nvhttp {
     if (result.affected) body["displayId"] = result.affected;
     for (const auto &target : result.displays) {
       nlohmann::json display {
-        {"id", target.id}, {"name", target.name}, {"kind", target.owned_virtual ? "virtual" : "physical"},
+        {"id", target.id}, {"name", target.name}, {"kind", (target.owned_virtual || target.virtual_output) ? "virtual" : "physical"},
         {"ready", target.ready}, {"removable", target.removable}, {"selectable", target.selectable},
         {"width", target.width}, {"height", target.height}, {"refreshRate", target.refresh_rate}
       };

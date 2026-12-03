@@ -46,6 +46,7 @@ namespace aurora::session_display {
     unsigned width, height;
     double refresh_rate;
     bool selectable = false;  ///< Ready exact owned target with a compatible pixel aspect ratio.
+    bool virtual_output = false;  ///< A virtual output managed outside this controller's lease set.
   };
 
   /** @brief HTTPS response snapshot. */

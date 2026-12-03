@@ -2378,6 +2378,15 @@ namespace stream {
       const auto &backend = displays::mac_backend();
 #endif
       auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode);
+#if defined(_WIN32)
+      if (reply.active && !session.privacy_display.empty() && display_device::aurora_only_display_active(session.privacy_display)) {
+        const auto active = std::ranges::find(reply.displays, reply.active, &displays::display::id);
+        if (active != reply.displays.end()) {
+          active->name = "Aurora Virtual Display";
+          active->virtual_output = true;
+        }
+      }
+#endif
       if (request.action != displays::operation::select || reply.state != displays::status::pending) return reply;
       const auto pending = session.display_control.capture.take_pending();
       if (pending) {
