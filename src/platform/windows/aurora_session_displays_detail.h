@@ -19,7 +19,9 @@ namespace aurora::session_display::windows_detail {
     bool available() const override;
     std::optional<std::vector<display>> topology() const override;
     std::unique_ptr<lease> create(display_mode mode, status &failure) const override;
+    bool supports_mixed_aspect() const override { return true; }
     display_id capture_id(std::string_view name) const;
+    std::optional<std::string> capture_name(display_id id) const;
 
   private:
     std::shared_ptr<display_state> state;

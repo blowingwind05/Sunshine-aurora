@@ -15,4 +15,13 @@ namespace aurora::session_display {
    * @return Zero when there is no unambiguous active source with that name.
    */
   display_id windows_capture_id(std::string_view output_name);
+
+  /** @brief Resolve a stable inventory ID to its current active capture name. */
+  std::optional<std::string> windows_capture_name(display_id id);
+
+  /** @brief Publish the capture target held by the sole session that owns a switch. Zero releases it. */
+  void set_windows_capture_target(display_id id);
+
+  /** @brief Read the ID held by the exclusive Windows capture route. */
+  display_id windows_capture_target();
 }

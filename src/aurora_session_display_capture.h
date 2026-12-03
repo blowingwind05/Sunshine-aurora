@@ -103,6 +103,16 @@ namespace aurora::session_display {
       if (!state.enabled || exclusive || state.pending) return;
       state.active = id;
       state.inventory_safe = id != 0;
+      source = id;
+      ordinary_source = id != 0;
+    }
+
+    /** @brief Identify the input viewport expected for an exact captured output. */
+    std::uint32_t viewport_generation(display_id id) const {
+      const std::lock_guard lock {mutex};
+      if (!id || !state.enabled || state.source_lost) return 0;
+      if (switching && state.pending && state.pending->id == id) return state.pending->generation;
+      return state.active == id ? active_generation : 0;
     }
 
     /** @brief Bind the first real converted source, and reject a later change before it can be encoded. */

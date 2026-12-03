@@ -676,7 +676,7 @@ namespace nvhttp {
 
   std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args, const paired_identity_t *identity) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     const auto [display_switch, display_end] = args.equal_range("auroraDisplaySwitch");
     launch_session->aurora_display_switch = identity && !identity->first.empty() &&
       display_switch != display_end && std::next(display_switch) == display_end && display_switch->second == "1"sv;

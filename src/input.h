@@ -41,6 +41,11 @@ namespace input {
    */
   void enqueue_display_stop(const std::shared_ptr<input_t> &input, std::function<void()> on_stopped = {});
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Accept a presentation barrier only when the ordered input worker has the new viewport. */
+  bool windows_display_viewport_ready(const std::shared_ptr<input_t> &input, std::uint32_t id, std::uint32_t generation);
+#endif
+
   /**
    * @brief Write a debug log representation of the input packet.
    *
@@ -220,6 +225,14 @@ namespace input {
 
     int env_logical_width;  ///< Width of the full capture environment after display scaling.
     int env_logical_height;  ///< Height of the full capture environment after display scaling.
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    std::uint32_t aurora_display_id = 0;  ///< Exact capture ID used to create these bounds.
+    std::uint32_t aurora_display_generation = 0;  ///< Presentation generation that owns these bounds.
+    std::uintptr_t aurora_monitor = 0;  ///< GDI monitor handle used for per-event bounds checks.
+    int aurora_monitor_width = 0;  ///< Physical image width.
+    int aurora_monitor_height = 0;  ///< Physical image height.
+#endif
 
     /**
      * @brief Check whether the touch-port bounds are initialized.

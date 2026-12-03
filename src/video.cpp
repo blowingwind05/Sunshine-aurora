@@ -39,12 +39,16 @@ extern "C" {
 #include "video.h"
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   #include "src/platform/macos/aurora_capture_target.h"
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  #include "src/platform/windows/aurora_session_displays.h"
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   #include "aurora_video_bitrate.h"
 #endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   #include "platform/macos/av_img_t.h"
+#endif
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   #include "stream.h"
 #endif
 
@@ -1515,6 +1519,12 @@ namespace video {
     for (int x = 0; x < 2; ++x) {
       disp.reset();
       disp = platf::display(type, display_name, config);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (disp) {
+        const auto exact = aurora::session_display::windows_capture_target();
+        if (exact && disp->aurora_display_id != exact) disp.reset();
+      }
+#endif
       if (disp) {
         break;
       }
@@ -1534,6 +1544,17 @@ namespace video {
    * @return True when capture may continue with the selected output.
    */
   bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, bool keep_current = false) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    // A requested output must resolve by identity. The legacy display index
+    // can silently start capturing another monitor when topology changes.
+    if (const auto exact = aurora::session_display::windows_capture_target()) {
+      const auto name = aurora::session_display::windows_capture_name(exact);
+      if (!name) return false;
+      display_names = {*name};
+      current_display_index = 0;
+      return true;
+    }
+#endif
     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
     const auto output_name {display_device::map_output_name(config::video.output_name)};
     std::string current_display_name;
@@ -1597,10 +1618,22 @@ namespace video {
     return true;
   }
 
-  /** @brief Whether an eligible managed Mac stream holds the initial capture selection. */
+  /** @brief Whether managed capture should ignore a legacy display-index change. */
   bool holds_capture_display([[maybe_unused]] const config_t &config) {
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     return config.aurora_session_display_fixed;
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    return aurora::session_display::windows_capture_target() != 0;
+#else
+    return false;
+#endif
+  }
+
+  /** @brief A pinned output still needs capture reinitialization when changing its identity. */
+  bool exact_capture_changed([[maybe_unused]] const platf::display_t &display) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    const auto target = aurora::session_display::windows_capture_target();
+    return target && target != display.aurora_display_id;
 #else
     return false;
 #endif
@@ -1625,6 +1658,25 @@ namespace video {
       // A dummy IDR may have been encoded before the first usable target sample.
       encoder.request_idr_frame();
     }
+    return true;
+  }
+#endif
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Mark a real Windows sample with the exact selection and its generation. */
+  bool observe_windows_capture_source(encode_session_t &encoder, const platf::display_t &display, std::int64_t pts, void *channel_data) {
+    const auto target = aurora::session_display::windows_capture_target();
+    if (!target) {
+      encoder.display_source.observe(display.aurora_display_id, pts, true);
+      return true;
+    }
+    // A capture being drained can still hand the encoder an old sample. Do
+    // not attach the new generation to it or let it change the pointer route.
+    if (target != display.aurora_display_id || !channel_data) return true;
+    auto &session = *static_cast<stream::session_t *>(channel_data);
+    std::uint32_t generation = 0;
+    if (!stream::session::aurora_display_capture(session).observe_source(target, false, &generation)) return false;
+    if (encoder.display_source.observe(target, pts, false, generation) && generation) encoder.request_idr_frame();
     return true;
   }
 #endif
@@ -1805,7 +1857,8 @@ namespace video {
         }
 
         if (switch_display_event->peek()) {
-          if (!std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); })) {
+          if (exact_capture_changed(*disp) ||
+              !std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); })) {
             artificial_reinit = true;
             return false;
           }
@@ -1815,7 +1868,13 @@ namespace video {
         return true;
       };
 
-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      bool hide_cursor = false;
+      auto *cursor = aurora::session_display::windows_capture_target() ? &hide_cursor : &display_cursor;
+#else
+      auto *cursor = &display_cursor;
+#endif
+      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, cursor);
 
       if (artificial_reinit && status != platf::capture_e::error) {
         status = platf::capture_e::reinit;
@@ -1979,11 +2038,11 @@ namespace video {
       }
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       packet->source_display_id = session.display_source.for_packet(av_packet->pts);
+      packet->display_generation = session.display_source.generation_for_packet(av_packet->pts);
+      packet->real_display_sample = session.display_source.is_real_sample(av_packet->pts);
 #endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
       packet->ordinary_display_source = session.display_source.allows_inventory();
-      packet->display_generation = session.display_source.generation_for_packet(av_packet->pts);
-      packet->real_display_sample = session.display_source.is_real_sample(av_packet->pts);
 #endif
 
       packet->replacements = &session.replacements;
@@ -2018,6 +2077,8 @@ namespace video {
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     packet->source_display_id = session.display_source.for_packet(encoded_frame.frame_index);
+    packet->display_generation = session.display_source.generation_for_packet(encoded_frame.frame_index);
+    packet->real_display_sample = session.display_source.is_real_sample(encoded_frame.frame_index);
 #endif
     packet->channel_data = channel_data;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
@@ -2606,7 +2667,10 @@ namespace video {
             return;
           }
 #elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          session->display_source.observe(disp->aurora_display_id, frame_nr, true);
+          if (!observe_windows_capture_source(*session, *disp, frame_nr, channel_data)) {
+            shutdown_event->raise(true);
+            return;
+          }
 #endif
         } else if (!images->running()) {
           break;
@@ -2658,7 +2722,7 @@ namespace video {
    * @param config Configuration values to apply.
    * @return Constructed port object.
    */
-  input::touch_port_t make_port(platf::display_t *display, const config_t &config) {
+  input::touch_port_t make_port(platf::display_t *display, const config_t &config, [[maybe_unused]] void *channel_data) {
     float wd = display->width;
     float hd = display->height;
 
@@ -2685,7 +2749,7 @@ namespace video {
     auto offsetX = (config.width - w2) * 0.5f;
     auto offsetY = (config.height - h2) * 0.5f;
 
-    return input::touch_port_t {
+    input::touch_port_t port {
       {
         display->offset_x,
         display->offset_y,
@@ -2703,6 +2767,17 @@ namespace video {
       display_env_logical_width,
       display_env_logical_height
     };
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (channel_data && display->aurora_display_id) {
+      auto &session = *static_cast<stream::session_t *>(channel_data);
+      port.aurora_display_id = display->aurora_display_id;
+      port.aurora_display_generation = stream::session::aurora_display_capture(session).viewport_generation(port.aurora_display_id);
+      port.aurora_monitor = display->aurora_monitor;
+      port.aurora_monitor_width = display->width;
+      port.aurora_monitor_height = display->height;
+    }
+#endif
+    return port;
   }
 
   /**
@@ -2784,7 +2859,7 @@ namespace video {
     }
 
     // absolute mouse coordinates require that the dimensions of the screen are known
-    ctx.touch_port_events->raise(make_port(disp, ctx.config));
+    ctx.touch_port_events->raise(make_port(disp, ctx.config, ctx.channel_data));
 
     // Update client with our current HDR display state
     hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
@@ -2945,8 +3020,10 @@ namespace video {
             }
           }
 #elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          if (frame_captured) {
-            pos->session->display_source.observe(disp->aurora_display_id, ctx->frame_nr, true);
+          if (frame_captured && !observe_windows_capture_source(*pos->session, *disp, ctx->frame_nr, ctx->channel_data)) {
+            ctx->shutdown_event->raise(true);
+            ++pos;
+            continue;
           }
 #endif
 
@@ -2968,7 +3045,8 @@ namespace video {
         })
 
         if (switch_display_event->peek()) {
-          if (!std::ranges::any_of(synced_session_ctxs, [](const auto &ctx) { return holds_capture_display(ctx->config); })) {
+          if (exact_capture_changed(*disp) ||
+              !std::ranges::any_of(synced_session_ctxs, [](const auto &ctx) { return holds_capture_display(ctx->config); })) {
             ec = platf::capture_e::reinit;
             return false;
           }
@@ -2984,7 +3062,13 @@ namespace video {
         return true;
       };
 
-      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, &display_cursor);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      bool hide_cursor = false;
+      auto *cursor = aurora::session_display::windows_capture_target() ? &hide_cursor : &display_cursor;
+#else
+      auto *cursor = &display_cursor;
+#endif
+      auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, cursor);
       switch (status) {
         case platf::capture_e::reinit:
         case platf::capture_e::error:
@@ -3096,7 +3180,7 @@ namespace video {
       }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
-      touch_port_event->raise(make_port(display.get(), config));
+      touch_port_event->raise(make_port(display.get(), config, channel_data));
 
       // Update client with our current HDR display state
       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);

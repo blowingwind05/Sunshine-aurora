@@ -56,6 +56,21 @@ namespace platf {
   bool aurora_desktop_size_matches(int width, int height) {
     return width == GetSystemMetrics(SM_CXVIRTUALSCREEN) && height == GetSystemMetrics(SM_CYVIRTUALSCREEN);
   }
+
+  bool aurora_monitor_bounds_match(std::uintptr_t monitor, int x, int y, int width, int height) {
+    MONITORINFO current {sizeof(current)};
+    if (!monitor || !GetMonitorInfoW(reinterpret_cast<HMONITOR>(monitor), &current)) return false;
+    const auto &bounds = current.rcMonitor;
+    return bounds.left - GetSystemMetrics(SM_XVIRTUALSCREEN) == x &&
+           bounds.top - GetSystemMetrics(SM_YVIRTUALSCREEN) == y &&
+           bounds.right - bounds.left == width && bounds.bottom - bounds.top == height;
+  }
+
+  bool aurora_pointer_on_monitor(std::uintptr_t monitor) {
+    POINT pointer {};
+    return monitor && GetCursorPos(&pointer) &&
+           MonitorFromPoint(pointer, MONITOR_DEFAULTTONULL) == reinterpret_cast<HMONITOR>(monitor);
+  }
 #endif
 }
 
@@ -525,6 +540,7 @@ namespace platf::dxgi {
             output = std::move(output_tmp);
 #ifdef AURORA_SUNSHINE_HOST
             aurora_display_id = aurora::session_display::windows_capture_id(utf_utils::to_utf8(desc.DeviceName));
+            aurora_monitor = reinterpret_cast<std::uintptr_t>(desc.Monitor);
 #endif
 
             offset_x = desc.DesktopCoordinates.left;

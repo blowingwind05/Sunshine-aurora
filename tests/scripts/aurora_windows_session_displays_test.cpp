@@ -170,6 +170,9 @@ namespace {
     const auto leased_id = lease->id();
     CHECK(f.platform.capture_id(R"(\\.\DISPLAY1)") == physical);
     CHECK(f.platform.capture_id(R"(\\.\display5)") == leased_id);
+    CHECK(f.platform.capture_name(physical) == R"(\\.\DISPLAY1)");
+    CHECK(f.platform.capture_name(leased_id) == R"(\\.\DISPLAY5)");
+    CHECK(!f.platform.capture_name(leased_id + 50));
     const auto inventory = f.platform.topology();
     CHECK(inventory && inventory->size() == 4);
     const auto item = std::ranges::find(*inventory, leased_id, &display::id);
@@ -181,6 +184,7 @@ namespace {
     CHECK(f.api->writes == 2 && f.api->active.m_paths.size() == 4);
     CHECK(mode_for(*f.api, 10).position.x == -3200 && mode_for(*f.api, existing_virtual).position.x == 1920);
     CHECK(f.platform.capture_id(R"(\\.\DISPLAY5)") == 0);
+    CHECK(!f.platform.capture_name(leased_id));
 
     const auto again = f.create();
     CHECK(again && again->id() != leased_id && f.platform.capture_id(R"(\\.\DISPLAY5)") == again->id());

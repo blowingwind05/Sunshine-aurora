@@ -109,7 +109,7 @@ namespace stream {
      * @return PEM certificate associated with the session's client.
      */
     const std::string &client_cert(session_t &session);
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     /** @brief Capture/input handle valid for the lifetime of this exact stream. */
     aurora::session_display::capture_target &aurora_display_capture(session_t &session);
 #endif

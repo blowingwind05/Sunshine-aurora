@@ -83,6 +83,8 @@ namespace aurora::session_display {
     virtual bool available() const = 0;
     virtual std::optional<std::vector<display>> topology() const = 0;
     virtual std::unique_ptr<lease> create(display_mode mode, status &failure) const = 0;
+    /** @brief Whether capture and pointer mapping can re-fit each source into the fixed video frame. */
+    virtual bool supports_mixed_aspect() const { return false; }
   };
 
   /** @brief The managed macOS implementation. */

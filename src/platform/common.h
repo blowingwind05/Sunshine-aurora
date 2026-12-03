@@ -82,6 +82,12 @@ namespace platf {
    * @return Whether both dimensions still match.
    */
   [[nodiscard]] bool aurora_desktop_size_matches(int width, int height);
+
+  /** @brief Verify the captured monitor bounds relative to the current virtual desktop. */
+  [[nodiscard]] bool aurora_monitor_bounds_match(std::uintptr_t monitor, int x, int y, int width, int height);
+
+  /** @brief Verify the system pointer is still on the captured monitor before a click or scroll. */
+  [[nodiscard]] bool aurora_pointer_on_monitor(std::uintptr_t monitor);
 #endif
   // Limited by bits in activeGamepadMask
   constexpr auto MAX_GAMEPADS = 16;  ///< Maximum number of simultaneously tracked gamepads.
@@ -791,6 +797,7 @@ namespace platf {
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     std::uint32_t aurora_display_id = 0;  ///< Exact Windows capture target, when uniquely identified.
+    std::uintptr_t aurora_monitor = 0;  ///< Local monitor handle from the captured DXGI output.
 #endif
 
     // Offsets for when streaming a specific monitor. By default, they are 0.

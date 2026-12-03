@@ -513,14 +513,15 @@ namespace stream {
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     aurora::session_display::controller display_control;  ///< Leases and exact capture target for this stream only.
+    bool display_switch_opt_in = false;  ///< Negotiated presentation barrier and encrypted input transport.
+    bool reliable_mouse_packet = false;  ///< Set only during the synchronous ENet receive callback.
+    std::mutex display_guard_mutex;  ///< Serializes selection and shutdown.
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     std::atomic<aurora::session_display::display_id> display_source {0};  ///< Last transmitted source.
+    bool owns_windows_capture = false;  ///< Whether this session holds the shared Windows capture override.
 #endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-    bool display_switch_opt_in = false;  ///< Negotiated presentation barrier and encrypted input transport.
-    bool reliable_mouse_packet = false;  ///< Set only during the synchronous ENet receive callback.
-    std::mutex display_guard_mutex;
     std::unique_ptr<platf::aurora_capture_target_t> display_guard;  ///< Retained through worker drain.
 #endif
 
@@ -821,7 +822,7 @@ namespace stream {
             net::packet_t packet {event.packet};
             auto message = parse_control_packet(*packet);
             if (message) {
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
               session->reliable_mouse_packet = event.channelID == CTRL_CHANNEL_MOUSE &&
                 (packet->flags & ENET_PACKET_FLAG_RELIABLE) != 0;
               auto clear_mouse_transport = util::fail_guard([session] { session->reliable_mouse_packet = false; });
@@ -1355,7 +1356,7 @@ namespace stream {
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
         input::passthrough(session->input, std::move(plaintext), session->display_switch_opt_in &&
           session->reliable_mouse_packet && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2));
 #else
@@ -1618,13 +1619,11 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       const bool real_display_idr = packet->is_idr() && packet->real_display_sample && packet->data_size() != 0;
       auto &display_capture = session->display_control.capture;
       if (session->display_switch_opt_in &&
           !display_capture.video_allowed(packet->source_display_id, packet->display_generation, real_display_idr)) continue;
-#endif
-#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       bool display_frame_sent = true;
 #endif
       auto lowseq = session->video.lowseq;
@@ -1921,13 +1920,15 @@ namespace stream {
           session->sent_video_frame.store(true, std::memory_order_release);
         }
 #endif
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
         if (display_frame_sent && packet->display_generation) {
           display_capture.video_sent(packet->source_display_id, packet->display_generation,
             static_cast<std::uint32_t>(packet->frame_index()), real_display_idr);
         } else if (!display_frame_sent && packet->display_generation && real_display_idr) {
           session->video.idr_events->raise(true);
         }
+#endif
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
         if (const auto source = display_frame_sent ? packet->source_display_id : 0) {
           const bool confirmed = packet->ordinary_display_source ?
             display_capture.report_inventory_ready(source) : display_capture.report_initial(source);
@@ -2309,7 +2310,7 @@ namespace stream {
       return session.client_cert;
     }
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     aurora::session_display::capture_target &aurora_display_capture(session_t &session) {
       return session.display_control.capture;
     }
@@ -2320,6 +2321,12 @@ namespace stream {
       if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
       const std::lock_guard lock {session.display_guard_mutex};
       if (state(session) != state_e::RUNNING || !session.display_control.capture.begin(request)) return false;
+#if defined(_WIN32)
+      if ((lease && (lease->id() != request.id || !lease->ready())) ||
+          !aurora::session_display::windows_capture_name(request.id)) return false;
+      session.owns_windows_capture = true;
+      aurora::session_display::set_windows_capture_target(request.id);
+#else
       std::function<bool(std::uint32_t)> owns;
       if (lease) {
         owns = [lease](std::uint32_t id) { return lease->id() == id && lease->ready(); };
@@ -2331,6 +2338,7 @@ namespace stream {
         session.display_guard = platf::aurora_select_capture_target(request.id, owns);
         if (!session.display_guard) return false;
       }
+#endif
       mail::man->event<int>(mail::switch_display)->raise(0);
       return true;
     }
@@ -2339,10 +2347,19 @@ namespace stream {
     bool display_presented(session_t &session, std::uint32_t generation, std::uint32_t frame) {
       if (state(session) != state_e::RUNNING || !nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
       const std::lock_guard lock {session.display_guard_mutex};
-      if (state(session) != state_e::RUNNING || !session.display_guard) return false;
+      if (state(session) != state_e::RUNNING) return false;
+#if defined(_WIN32)
+      if (!session.owns_windows_capture) return false;
+      return session.display_control.capture.presented(generation, frame, [&](auto id) {
+        return aurora::session_display::windows_capture_target() == id &&
+               input::windows_display_viewport_ready(session.input, id, generation);
+      });
+#else
+      if (!session.display_guard) return false;
       return session.display_control.capture.presented(generation, frame, [&](auto id) {
         return platf::aurora_capture_target_ready() == id && session.display_guard->enable_absolute_input(id);
       });
+#endif
     }
 
     aurora::session_display::result aurora_display_command(session_t &session,
@@ -2350,8 +2367,17 @@ namespace stream {
       namespace displays = aurora::session_display;
       if (!authorized()) return displays::result {displays::status::denied};
       const auto &video = session.config.monitor;
-      auto reply = session.display_control.apply(request, displays::mac_backend(), authorized, session.display_switch_opt_in,
-        {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height), static_cast<unsigned>(video.framerate)});
+      const displays::display_mode mode {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height),
+        static_cast<unsigned>(video.framerate)};
+      auto command = request;
+#if defined(_WIN32)
+      session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
+      if (command.action == displays::operation::create && !command.mode.width) command.mode = mode;
+      const auto &backend = displays::windows_backend();
+#else
+      const auto &backend = displays::mac_backend();
+#endif
+      auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode);
       if (request.action != displays::operation::select || reply.state != displays::status::pending) return reply;
       const auto pending = session.display_control.capture.take_pending();
       if (pending) {
@@ -2374,30 +2400,14 @@ namespace stream {
     }
 
     bool aurora_display_failed(const session_t &session) {
+#if defined(_WIN32)
+      if (session.display_control.capture.owns_override()) {
+        const auto exact = aurora::session_display::windows_capture_target();
+        if (exact && !aurora::session_display::windows_capture_name(exact)) return true;
+      }
+#endif
       return session.display_control.capture.snapshot().source_lost ||
              session.display_control.capture.expired() || session.display_control.lost_target();
-    }
-#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    aurora::session_display::result aurora_display_command(session_t &session,
-      const aurora::session_display::command &request, const std::function<bool()> &authorized) {
-      namespace displays = aurora::session_display;
-      session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
-      const auto &video = session.config.monitor;
-      const displays::display_mode mode {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height),
-        static_cast<unsigned>(video.framerate)};
-      auto command = request;
-      if (command.action == displays::operation::create && !command.mode.width) {
-        command.mode = mode;
-      }
-      return session.display_control.apply(command, displays::windows_backend(), authorized, false, mode);
-    }
-
-    bool aurora_display_exclusive(const session_t &session) {
-      return session.display_control.exclusive();
-    }
-
-    bool aurora_display_failed(const session_t &session) {
-      return session.display_control.lost_target();
     }
 #endif
 
@@ -2551,11 +2561,14 @@ namespace stream {
       if (session.video.bitrate) {
         session.video.bitrate->close();
       }
-#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#endif
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       {
         const std::lock_guard lock {session.display_guard_mutex};
         session.display_control.capture.close();
+#if defined(__APPLE__)
         if (session.display_guard) session.display_guard->disable_absolute_input();
+#endif
       }
 #endif
       session.shutdown_event->raise(true);
@@ -2590,14 +2603,21 @@ namespace stream {
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
       session.controlEnd.view();
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       if (session.display_switch_opt_in) {
         std::promise<void> input_stopped;
         const auto stopped = input_stopped.get_future();
         input::enqueue_display_stop(session.input, [&] { input_stopped.set_value(); });
         stopped.wait();
         const std::lock_guard lock {session.display_guard_mutex};
+#if defined(_WIN32)
+        if (session.owns_windows_capture) {
+          aurora::session_display::set_windows_capture_target(0);
+          session.owns_windows_capture = false;
+        }
+#else
         session.display_guard.reset();
+#endif
       }
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -2767,6 +2787,9 @@ namespace stream {
           (config.encryptionFlagsEnabled & display_encryption) == display_encryption &&
           !::config::aurora_display_exclusive && !::config::aurora_privacy_screensaver) {
         session->display_control.capture.enable();
+        session->display_switch_opt_in = launch_session.aurora_display_switch && config.controlProtocolType == 13 &&
+          config.monitor.width > 0 && config.monitor.height > 0 && !config.monitor.dynamicRange &&
+          !config.monitor.chromaSamplingType;
       }
       if (session->encrypted_rtsp && !session->client_cert.empty() && config.live_bitrate) {
         if (auto token = new_video_bitrate_token(); !token.empty()) {

@@ -79,7 +79,7 @@ namespace rtsp_stream {
     uint32_t control_connect_data;  ///< Client-provided token used when connecting the control channel.
 
     bool aurora_client_cursor = false;  ///< Exclude the cursor from captured video after successful negotiation.
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     bool aurora_display_switch = false;  ///< Paired client opted into the presentation barrier on this launch or resume.
 #endif
     bool host_audio;  ///< Whether host audio should be played locally.

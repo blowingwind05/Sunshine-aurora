@@ -3,6 +3,7 @@
  * @brief Lease an inactive MttVDD target without replacing the Windows desktop layout.
  */
 #include "aurora_session_displays_detail.h"
+#include <atomic>
 
 #include <display_device/windows/win_api_layer.h>
 #include <display_device/windows/win_api_utils.h>
@@ -380,6 +381,18 @@ namespace aurora::session_display {
       return found == outputs->end() ? 0 : found->entry.id;
     }
 
+    std::optional<std::string> windows_display_backend::capture_name(display_id id) const {
+      if (!id) return {};
+      std::lock_guard lock {state->mutex};
+      const auto outputs = state->inventory();
+      if (!outputs) return {};
+      const auto found = std::ranges::find_if(*outputs, [id](const auto &output) {
+        return output.entry.ready && output.entry.id == id;
+      });
+      if (found == outputs->end()) return {};
+      return found->capture_name;
+    }
+
     std::unique_ptr<lease> windows_display_backend::create(display_mode mode, status &failure) const {
       failure = status::unavailable;
       if (!mode.width || !mode.height || mode.width > 7680 || mode.height > 4320 || mode.fps > 240) {
@@ -437,6 +450,8 @@ namespace aurora::session_display {
   }
 
   namespace {
+    std::atomic<display_id> exact_windows_target {0};
+
     const windows_detail::windows_display_backend &native_backend() {
       static const windows_detail::windows_display_backend backend {std::make_shared<display_device::WinApiLayer>(), mttvdd_target};
       return backend;
@@ -449,5 +464,17 @@ namespace aurora::session_display {
 
   display_id windows_capture_id(std::string_view output_name) {
     return native_backend().capture_id(output_name);
+  }
+
+  std::optional<std::string> windows_capture_name(display_id id) {
+    return native_backend().capture_name(id);
+  }
+
+  void set_windows_capture_target(display_id id) {
+    exact_windows_target.store(id, std::memory_order_release);
+  }
+
+  display_id windows_capture_target() {
+    return exact_windows_target.load(std::memory_order_acquire);
   }
 }

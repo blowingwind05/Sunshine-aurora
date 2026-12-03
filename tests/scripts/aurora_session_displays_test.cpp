@@ -271,6 +271,38 @@ int main() {
   require(windows(remove_virtual).state == status::ok && !windows_driver.mounted,
     "Windows can remove its staged display once the physical capture source is confirmed");
 
+  controller windows_switch;
+  fake_backend windows_switch_driver;
+  windows_switch_driver.primary_mode = {1920, 1080, 60};
+  windows_switch.capture.enable();
+  windows_switch.capture.set_inventory_source(10);
+  const auto windows_control = [&](const command &request) {
+    return windows_switch.apply(request, windows_switch_driver, authorized, true, {1920, 1080, 60});
+  };
+  const auto virtual_screen = windows_control(create_1080);
+  require(virtual_screen.state == status::ok && virtual_screen.can_select, "opted-in Windows session can select its staged display");
+  const auto select_screen = [&](display_id target, display_id previous, std::uint32_t first_frame) {
+    require(windows_control(command {select, target}).state == status::pending, "request exact Windows capture");
+    const auto ticket = windows_switch.capture.take_pending();
+    require(ticket && windows_switch.capture.begin(*ticket), "pause the old input route before capture");
+    require(windows_switch.capture.viewport_generation(target) == ticket->generation &&
+      windows_switch.capture.viewport_generation(previous) != ticket->generation, "bind the new pointer viewport to the new generation");
+    require(!windows_switch.capture.video_allowed(previous, 0, true), "discard old capture packets after switching starts");
+    std::uint32_t observed = 0;
+    require(windows_switch.capture.observe_source(target, false, &observed) && observed == ticket->generation, "tag only an exact target frame");
+    require(!windows_switch.capture.video_allowed(target, observed, false) &&
+      windows_switch.capture.video_allowed(target, observed, true), "wait for a real target keyframe");
+    windows_switch.capture.video_sent(target, observed, first_frame, true);
+    require(!windows_switch.capture.presented(observed, first_frame, [](auto) { return false; }) &&
+      windows_control(display_list).active == previous, "a matching frame cannot reopen pointer input through a stale viewport");
+    require(windows_switch.capture.presented(observed, first_frame, [target](auto id) { return id == target; }) &&
+      windows_control(display_list).active == target, "confirm both the target frame and pointer coordinates");
+  };
+  select_screen(virtual_screen.affected, 10, 42);
+  require(windows_control(command {remove, virtual_screen.affected}).state == status::in_use, "do not remove the currently captured virtual display");
+  select_screen(10, virtual_screen.affected, 86);
+  require(windows_control(command {remove, virtual_screen.affected}).state == status::ok, "return to the physical screen and release the virtual display");
+
   std::puts("Aurora display command, capture acknowledgement and lease lifecycle passed");
 }
 #endif

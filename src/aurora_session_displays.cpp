@@ -127,9 +127,10 @@ namespace aurora::session_display {
     } else if (reply.can_select && !reply.pending) {
       const auto active = std::ranges::find(reply.displays, reply.active, &display::id);
       for (auto &target : reply.displays) {
-        target.selectable = target.ready &&
-                            same_aspect(active->width, active->height, target.width, target.height) &&
-                            (!stream_mode.width || same_aspect(stream_mode.width, stream_mode.height, target.width, target.height));
+        target.selectable = target.ready && target.width && target.height &&
+                            (platform.supports_mixed_aspect() ||
+                             (same_aspect(active->width, active->height, target.width, target.height) &&
+                              (!stream_mode.width || same_aspect(stream_mode.width, stream_mode.height, target.width, target.height))));
       }
     }
     return authorized() ? std::move(reply) : result {status::denied};
