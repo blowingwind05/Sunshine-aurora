@@ -2306,7 +2306,7 @@ namespace nvhttp {
   }
 #endif
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   bool aurora_session_display_client_authorized(std::string_view cert) {
     auto certificate = crypto::x509(cert);
     if (!certificate) return false;
@@ -2499,7 +2499,7 @@ namespace nvhttp {
     });
     https_server.resource["^/applist$"]["GET"] = authorized(applist);
     https_server.resource["^/appasset$"]["GET"] = authorized(appasset);
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     https_server.resource["^/aurora-session-displays$"]["POST"] = [&https_server](resp_https_t response, req_https_t request) {
       aurora_session_displays(https_server, response, request);
     };

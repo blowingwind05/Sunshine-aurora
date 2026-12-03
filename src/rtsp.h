@@ -12,7 +12,7 @@
 #include "aurora_client_cursor.h"
 #include "crypto.h"
 #include "thread_safe.h"
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   #include "aurora_session_displays.h"
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -32,7 +32,7 @@ namespace rtsp_stream {
   /** @brief Complete any deferred final actions on clean host shutdown. */
   void aurora_session_safety_shutdown();
 #endif
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   /**
    * @brief Dispatch an HTTPS command to the sole running session owned by the exact TLS certificate.
    * @param cert Verified peer certificate in PEM form.

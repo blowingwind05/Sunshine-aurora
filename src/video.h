@@ -13,7 +13,7 @@
 #include "platform/common.h"
 #include "thread_safe.h"
 #include "video_colorspace.h"
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   #include "aurora_session_display_capture.h"
 #endif
 
@@ -434,7 +434,7 @@ namespace video {
    */
   struct encode_session_t {
     virtual ~encode_session_t() = default;
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     aurora::session_display::encoded_display_source display_source;  ///< First real sample converted for this encoder.
 #endif
 
@@ -543,8 +543,10 @@ namespace video {
 
     std::vector<replace_t> *replacements = nullptr;  ///< Optional encoded-byte substitutions applied before packetization.
     void *channel_data = nullptr;  ///< Platform or protocol state carried with this packet.
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    std::uint32_t source_display_id = 0;  ///< Exact display ID on packets backed by a real capture sample.
+#endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-    std::uint32_t source_display_id = 0;  ///< Exact Quartz ID on packets backed by a real capture sample.
     bool ordinary_display_source = false;  ///< The capture path excludes staged Aurora monitors.
     std::uint32_t display_generation = 0;  ///< Generation propagated from this exact source in this encoder instance.
     bool real_display_sample = false;  ///< The encoder received a fresh converted sample at this packet's PTS.

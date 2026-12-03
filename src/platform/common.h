@@ -74,6 +74,15 @@ namespace nvenc {
 }
 
 namespace platf {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /**
+   * @brief Check whether captured absolute coordinates still use the current Windows desktop size.
+   * @param width Full desktop width in pixels from the active capture.
+   * @param height Full desktop height in pixels from the active capture.
+   * @return Whether both dimensions still match.
+   */
+  [[nodiscard]] bool aurora_desktop_size_matches(int width, int height);
+#endif
   // Limited by bits in activeGamepadMask
   constexpr auto MAX_GAMEPADS = 16;  ///< Maximum number of simultaneously tracked gamepads.
 
@@ -779,6 +788,10 @@ namespace platf {
     }
 
     virtual ~display_t() = default;
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    std::uint32_t aurora_display_id = 0;  ///< Exact Windows capture target, when uniquely identified.
+#endif
 
     // Offsets for when streaming a specific monitor. By default, they are 0.
     int offset_x {0};  ///< Horizontal capture offset in physical pixels.

@@ -180,6 +180,12 @@ endif ()
 # Standalone fixture programs in tests/scripts own their own entry points.
 list(FILTER TEST_SOURCES EXCLUDE REGEX "/tests/scripts/")
 
+if(WIN32 AND AURORA_SUNSHINE_HOST)
+    add_executable(test_aurora_windows_session_displays scripts/aurora_windows_session_displays_test.cpp)
+    target_link_libraries(test_aurora_windows_session_displays PRIVATE aurora_sunshine_engine)
+    add_test(NAME aurora_windows_session_displays COMMAND test_aurora_windows_session_displays)
+endif()
+
 if(APPLE AND AURORA_SUNSHINE_HOST)
     add_executable(test_aurora_mac_startup_permissions scripts/aurora_mac_startup_permissions_test.cpp)
     target_compile_options(test_aurora_mac_startup_permissions PRIVATE ${SUNSHINE_COMPILE_OPTIONS})

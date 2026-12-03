@@ -45,6 +45,8 @@ extern "C" {
 #include "utility.h"
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   #include "src/platform/macos/aurora_capture_target.h"
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  #include "src/platform/windows/aurora_session_displays.h"
 #endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
   #include "src/platform/macos/aurora_privacy.h"
@@ -509,8 +511,13 @@ namespace stream {
 
     std::shared_ptr<input::input_t> input;  ///< Platform input device state for this stream.
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     aurora::session_display::controller display_control;  ///< Leases and exact capture target for this stream only.
+#endif
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    std::atomic<aurora::session_display::display_id> display_source {0};  ///< Last transmitted source.
+#endif
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     bool display_switch_opt_in = false;  ///< Negotiated presentation barrier and encrypted input transport.
     bool reliable_mouse_packet = false;  ///< Set only during the synchronous ENet receive callback.
     std::mutex display_guard_mutex;
@@ -1616,6 +1623,8 @@ namespace stream {
       auto &display_capture = session->display_control.capture;
       if (session->display_switch_opt_in &&
           !display_capture.video_allowed(packet->source_display_id, packet->display_generation, real_display_idr)) continue;
+#endif
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       bool display_frame_sent = true;
 #endif
       auto lowseq = session->video.lowseq;
@@ -1869,7 +1878,7 @@ namespace stream {
                     session->localAddress,
                   };
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
                   display_frame_sent = platf::send(send_info) && display_frame_sent;
 #else
                   platf::send(send_info);
@@ -1925,6 +1934,10 @@ namespace stream {
           if (confirmed) {
             BOOST_LOG(debug) << "Aurora confirmed Mac capture source " << source;
           }
+        }
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if (display_frame_sent) {
+          session->display_source.store(packet->source_display_id, std::memory_order_release);
         }
 #endif
       } catch (const std::exception &e) {
@@ -2364,6 +2377,28 @@ namespace stream {
       return session.display_control.capture.snapshot().source_lost ||
              session.display_control.capture.expired() || session.display_control.lost_target();
     }
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    aurora::session_display::result aurora_display_command(session_t &session,
+      const aurora::session_display::command &request, const std::function<bool()> &authorized) {
+      namespace displays = aurora::session_display;
+      session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
+      const auto &video = session.config.monitor;
+      const displays::display_mode mode {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height),
+        static_cast<unsigned>(video.framerate)};
+      auto command = request;
+      if (command.action == displays::operation::create && !command.mode.width) {
+        command.mode = mode;
+      }
+      return session.display_control.apply(command, displays::windows_backend(), authorized, false, mode);
+    }
+
+    bool aurora_display_exclusive(const session_t &session) {
+      return session.display_control.exclusive();
+    }
+
+    bool aurora_display_failed(const session_t &session) {
+      return session.display_control.lost_target();
+    }
 #endif
 
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
@@ -2566,6 +2601,9 @@ namespace stream {
       }
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (!session.display_control.cleanup()) {
+        BOOST_LOG(warning) << "Could not confirm removal of a Windows session virtual display";
+      }
       aurora_privacy_release(session);
       if (aurora_displays_owned(session)) std::ignore = display_device::aurora_restore_local_displays();
       if (config::aurora_privacy_screensaver) display_device::aurora_screensaver_release();
@@ -2724,6 +2762,12 @@ namespace stream {
       session->encrypted_rtsp = launch_session.rtsp_cipher.has_value();
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      constexpr auto display_encryption = SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2;
+      if (session->encrypted_rtsp && !session->client_cert.empty() &&
+          (config.encryptionFlagsEnabled & display_encryption) == display_encryption &&
+          !::config::aurora_display_exclusive && !::config::aurora_privacy_screensaver) {
+        session->display_control.capture.enable();
+      }
       if (session->encrypted_rtsp && !session->client_cert.empty() && config.live_bitrate) {
         if (auto token = new_video_bitrate_token(); !token.empty()) {
           session->video.bitrate.emplace(std::move(token), *config.live_bitrate);

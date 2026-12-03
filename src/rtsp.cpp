@@ -749,6 +749,9 @@ namespace rtsp_stream {
       if (std::ranges::any_of(*_session_slots, [](const auto &slot) {
             return stream::session::aurora_privacy_owned(*slot) || stream::session::aurora_displays_owned(*slot);
           })) return insert_result::privacy_conflict;
+      if (std::ranges::any_of(*_session_slots, [](const auto &slot) {
+            return stream::session::aurora_display_exclusive(*slot);
+          })) return insert_result::display_conflict;
 #elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   #ifdef AURORA_MACOS_PRIVACY_PREVIEW
       if (aurora_privacy::current() || (!_session_slots->empty() && config::aurora_privacy_screensaver) ||
@@ -770,7 +773,7 @@ namespace rtsp_stream {
       return insert_result::accepted;
     }
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     /** @brief Hold topology ownership across commands and prevent new shared-capture admission. */
     aurora::session_display::result session_displays(std::string_view cert,
       const aurora::session_display::command &request, const std::function<bool()> &authorize) {
@@ -781,21 +784,24 @@ namespace rtsp_stream {
       }
       auto &slot = **_session_slots->begin();
       if (client_cert(slot) != cert) return aurora::session_display::result {aurora::session_display::status::denied};
-  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+  #if defined(_WIN32)
+      const bool privacy = config::aurora_display_exclusive || config::aurora_privacy_screensaver ||
+                           aurora_privacy_owned(slot) || aurora_displays_owned(slot);
+  #elif defined(AURORA_MACOS_PRIVACY_PREVIEW)
       const bool privacy = aurora_mac_privacy_owned(slot);
+  #else
+      constexpr bool privacy = false;
+  #endif
       if (privacy && request.action != aurora::session_display::operation::list) {
         return aurora::session_display::result {aurora::session_display::status::busy};
       }
-  #endif
       auto result = aurora_display_command(slot, request, [&] {
         return state(slot) == state_e::RUNNING && authorize();
       });
-  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
       if (privacy) {
         result.can_create = false;
         result.can_select = false;
       }
-  #endif
       return result;
     }
 
@@ -892,6 +898,7 @@ namespace rtsp_stream {
         return "off";
       };
       if (action == aurora_privacy_action::status) return confirmed_mode();
+      if (action != aurora_privacy_action::off && aurora_display_exclusive(slot)) return confirmed_mode();
       if (action == aurora_privacy_action::display_off) {
         if (!aurora_displays_close(slot)) return confirmed_mode();
         aurora_privacy_release(slot);
@@ -947,9 +954,10 @@ namespace rtsp_stream {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
         check_live_privacy();
         const auto now = std::chrono::steady_clock::now();
-        if (!config::aurora_display_id.empty() && now >= display_check_due) {
+        if (now >= display_check_due) {
           display_check_due = now + 250ms;
-          if (!display_device::aurora_display_ready()) {
+          check_live_displays();
+          if (!config::aurora_display_id.empty() && !display_device::aurora_display_ready()) {
             BOOST_LOG(warning) << "Aurora virtual display configuration changed; ending the stream";
             clear();
           }
@@ -991,7 +999,7 @@ namespace rtsp_stream {
 
   rtsp_server_t server {};  ///< Singleton RTSP server used by GameStream launch sessions.
 
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   aurora::session_display::result aurora_session_displays(std::string_view cert,
     const aurora::session_display::command &request, const std::function<bool()> &authorize) {
     return server.session_displays(cert, request, authorize);

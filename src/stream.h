@@ -14,7 +14,7 @@
 #include "audio.h"
 #include "crypto.h"
 #include "video.h"
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   #include "aurora_session_displays.h"
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -112,7 +112,9 @@ namespace stream {
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     /** @brief Capture/input handle valid for the lifetime of this exact stream. */
     aurora::session_display::capture_target &aurora_display_capture(session_t &session);
+#endif
 
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     /** @brief Apply an authorized display command under the RTSP registry lock. */
     aurora::session_display::result aurora_display_command(session_t &session,
       const aurora::session_display::command &request, const std::function<bool()> &authorized);

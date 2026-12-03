@@ -42,6 +42,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 #include "src/config.h"
 #ifdef AURORA_SUNSHINE_HOST
   #include "src/aurora_capture_geometry.h"
+  #include "src/platform/windows/aurora_session_displays.h"
 #endif
 #include "src/display_device.h"
 #include "src/logging.h"
@@ -50,6 +51,12 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 
 namespace platf {
   using namespace std::literals;
+
+#ifdef AURORA_SUNSHINE_HOST
+  bool aurora_desktop_size_matches(int width, int height) {
+    return width == GetSystemMetrics(SM_CXVIRTUALSCREEN) && height == GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  }
+#endif
 }
 
 namespace platf::dxgi {
@@ -516,6 +523,9 @@ namespace platf::dxgi {
 
           if (desc.AttachedToDesktop && test_dxgi_duplication(adapter_tmp, output_tmp, false)) {
             output = std::move(output_tmp);
+#ifdef AURORA_SUNSHINE_HOST
+            aurora_display_id = aurora::session_display::windows_capture_id(utf_utils::to_utf8(desc.DeviceName));
+#endif
 
             offset_x = desc.DesktopCoordinates.left;
             offset_y = desc.DesktopCoordinates.top;

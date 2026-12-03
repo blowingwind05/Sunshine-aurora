@@ -29,7 +29,7 @@
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
 namespace nvhttp {
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   /** @brief Revalidate the session owner's exact paired certificate, including expiry and revocation. */
   [[nodiscard]] bool aurora_session_display_client_authorized(std::string_view cert);
 #endif

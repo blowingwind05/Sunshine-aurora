@@ -9,5 +9,10 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         version.lib)
 
 if(AURORA_SUNSHINE_HOST)
+    set(aurora_session_display_sources
+        "${CMAKE_SOURCE_DIR}/src/aurora_session_displays.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/aurora_session_displays.cpp")
+    target_sources(${sunshine_engine_target} PRIVATE ${aurora_session_display_sources})
+    list(APPEND SUNSHINE_TARGET_FILES ${aurora_session_display_sources})
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES shell32 ole32 uuid advapi32)
 endif()

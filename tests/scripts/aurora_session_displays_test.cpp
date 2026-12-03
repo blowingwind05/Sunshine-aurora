@@ -251,6 +251,26 @@ int main() {
     !staging.capture.report_inventory_ready(10) && stage(display_list).state == status::not_ready,
     "a changed source revokes inventory and late packets cannot restore it");
   require(staging.cleanup(), "staging lease cleanup");
+
+  controller windows_inventory;
+  fake_backend windows_driver;
+  windows_inventory.capture.enable();
+  const auto windows = [&](const auto &request) {
+    return windows_inventory.apply(request, windows_driver, authorized, false, {1920, 1080, 60});
+  };
+  require(windows(display_list).state == status::not_ready, "Windows inventory requires a transmitted source");
+  windows_inventory.capture.set_inventory_source(10);
+  const auto windows_created = windows(create_1080);
+  require(windows_created.state == status::ok && windows_created.active == 10 && !windows_created.can_select,
+    "Windows can stage a new display while the original remains the capture target");
+  windows_inventory.capture.set_inventory_source(windows_created.affected);
+  require(windows(remove_virtual).state == status::in_use, "Windows cannot remove the source that is still streaming");
+  windows_inventory.capture.set_inventory_source(0);
+  require(windows(remove_virtual).state == status::not_ready, "Windows cannot remove a display while the source is uncertain");
+  windows_inventory.capture.set_inventory_source(10);
+  require(windows(remove_virtual).state == status::ok && !windows_driver.mounted,
+    "Windows can remove its staged display once the physical capture source is confirmed");
+
   std::puts("Aurora display command, capture acknowledgement and lease lifecycle passed");
 }
 #endif

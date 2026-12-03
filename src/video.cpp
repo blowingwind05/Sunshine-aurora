@@ -1977,8 +1977,10 @@ namespace video {
       if (av_packet && av_packet->pts == frame_nr) {
         packet->frame_timestamp = frame_timestamp;
       }
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       packet->source_display_id = session.display_source.for_packet(av_packet->pts);
+#endif
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
       packet->ordinary_display_source = session.display_source.allows_inventory();
       packet->display_generation = session.display_source.generation_for_packet(av_packet->pts);
       packet->real_display_sample = session.display_source.is_real_sample(av_packet->pts);
@@ -2014,6 +2016,9 @@ namespace video {
     }
 
     auto packet = std::make_unique<packet_raw_generic>(std::move(encoded_frame.data), encoded_frame.frame_index, encoded_frame.idr);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    packet->source_display_id = session.display_source.for_packet(encoded_frame.frame_index);
+#endif
     packet->channel_data = channel_data;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
@@ -2600,6 +2605,8 @@ namespace video {
             shutdown_event->raise(true);
             return;
           }
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          session->display_source.observe(disp->aurora_display_id, frame_nr, true);
 #endif
         } else if (!images->running()) {
           break;
@@ -2936,6 +2943,10 @@ namespace video {
               ++pos;
               continue;
             }
+          }
+#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          if (frame_captured) {
+            pos->session->display_source.observe(disp->aurora_display_id, ctx->frame_nr, true);
           }
 #endif
 

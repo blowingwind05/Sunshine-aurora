@@ -808,6 +808,13 @@ namespace input {
       BOOST_LOG(verbose) << "Ignoring early absolute input without a touch port"sv;
       return std::nullopt;
     }
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    // The old viewport becomes unsafe as soon as Windows adds or removes an extended screen.
+    // Capture publishes a new viewport when the DXGI factory is recreated for the new topology.
+    if (!platf::aurora_desktop_size_matches(touch_port.env_width, touch_port.env_height)) {
+      return std::nullopt;
+    }
+#endif
 
     auto scalarX = touch_port.width / size.first;
     auto scalarY = touch_port.height / size.second;

@@ -14,7 +14,7 @@
 #include <optional>
 
 namespace aurora::session_display {
-  using display_id = std::uint32_t;  ///< Exact native Quartz display ID, zero is reserved.
+  using display_id = std::uint32_t;  ///< Exact display identity reported by a platform backend. Zero is reserved.
 
   /** @brief A request may be acknowledged only by its assigned generation and exact target. */
   struct switch_request {
@@ -92,6 +92,17 @@ namespace aurora::session_display {
     void enable() {
       const std::lock_guard lock {mutex};
       state.enabled = true;
+    }
+
+    /**
+     * @brief Record the last sent capture source for inventory without live capture switching.
+     * @param id Exact display that supplied the last transmitted frame, or zero when unknown.
+     */
+    void set_inventory_source(display_id id) {
+      const std::lock_guard lock {mutex};
+      if (!state.enabled || exclusive || state.pending) return;
+      state.active = id;
+      state.inventory_safe = id != 0;
     }
 
     /** @brief Bind the first real converted source, and reject a later change before it can be encoded. */
