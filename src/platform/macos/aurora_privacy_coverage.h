@@ -11,11 +11,10 @@
 #include <vector>
 
 namespace aurora_privacy::coverage {
-  using clock = std::chrono::steady_clock;  ///< Clock for the most recent WindowServer confirmation.
-  inline constexpr auto snapshot_interval = std::chrono::milliseconds {100};  ///< Minimum interval between routine snapshots.
-  inline constexpr auto confirmation_timeout = 4 * snapshot_interval;  ///< Maximum age of a confirmation while delivering video.
+  using clock = std::chrono::steady_clock;  ///< Clock for startup verification deadlines.
+  inline constexpr auto confirmation_timeout = std::chrono::milliseconds {400};  ///< Maximum time to verify an initial snapshot.
 
-  /** @brief Prevent unexpected coverage loss from becoming an ordinary capture transition. */
+  /** @brief Require an explicit release before switching a filtered capture to ordinary capture. */
   class capture_lifetime {
   public:
     /** @brief Whether protected frames may still be delivered. */
@@ -23,7 +22,7 @@ namespace aurora_privacy::coverage {
       return state == phase::active;
     }
 
-    /** @brief Permanently invalidate coverage unless the owner already requested release. */
+    /** @brief Invalidate the capture lifetime unless the owner already requested release. */
     bool invalidate() {
       auto active = phase::active;
       return state.compare_exchange_strong(active, phase::lost);
@@ -161,7 +160,7 @@ namespace aurora_privacy::coverage {
     return false;
   }
 
-  /** @brief Whether a WindowServer confirmation is recent enough to keep streaming. */
+  /** @brief Whether a WindowServer confirmation completed within the startup verification budget. */
   inline bool fresh(clock::time_point checked, clock::time_point now) {
     return checked != clock::time_point {} && now >= checked && now - checked < confirmation_timeout;
   }

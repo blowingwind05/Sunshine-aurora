@@ -123,12 +123,12 @@ int main() {
   require(coverage::fresh(checked, checked + coverage::confirmation_timeout - 1ms), "confirmation just before timeout");
   require(!coverage::fresh(checked, checked + coverage::confirmation_timeout), "expired confirmation");
   coverage::capture_lifetime deliberate;
-  require(deliberate.valid() && !deliberate.release_requested(), "covered capture starts active");
+  require(deliberate.valid() && !deliberate.release_requested(), "filtered capture starts active");
   require(deliberate.request_release() && deliberate.release_requested(), "deliberate release permits an ordinary capture transition");
-  require(!deliberate.valid() && !deliberate.invalidate(), "covered frames stop before the curtain is removed");
+  require(!deliberate.valid() && !deliberate.invalidate(), "filtered frames stop before the curtain is removed");
 
   coverage::capture_lifetime lost;
-  require(lost.invalidate() && !lost.valid(), "unexpected coverage loss stops protected capture");
-  require(!lost.request_release() && !lost.release_requested(), "unexpected loss cannot resume ordinary capture");
+  require(lost.invalidate() && !lost.valid(), "terminal capture failure stops filtered capture");
+  require(!lost.request_release() && !lost.release_requested(), "terminal failure cannot resume ordinary capture");
   std::puts("PASS: curtain metadata, ordering, confirmation age, and capture transitions");
 }

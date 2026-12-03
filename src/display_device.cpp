@@ -1220,25 +1220,14 @@ namespace display_device {
         curtain.visible = true;
         started.set_value(true);
         signaled = true;
-        auto check_due = std::chrono::steady_clock::now();
-        bool lost = false;
         while (!stop.stop_requested()) {
           MSG message;
           while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if (message.message == WM_QUIT) lost = true;
+            if (message.message == WM_QUIT) return;
             DispatchMessageW(&message);
           }
-          const auto now = std::chrono::steady_clock::now();
-          if (!lost && now >= check_due) {
-            check_due = now + std::chrono::milliseconds(250);
-            const auto live = curtain_monitors();
-            lost = !curtain_on_input_desktop() || !curtain_dwm_ready() || !windows_valid() || !live ||
-                   !std::ranges::equal(*monitors, *live, [](const auto &a, const auto &b) {
-                     return a.source == b.source && EqualRect(&a.rectangle, &b.rectangle);
-                   });
-          }
           const auto requested_revision = curtain.artwork_revision.load();
-          if (!lost && requested_revision != artwork_revision) {
+          if (requested_revision != artwork_revision) {
             artwork_revision = requested_revision;
             auto replacement = aurora::host::PrivacyScreensaverImage::load(profile);
             std::error_code error;
@@ -1246,10 +1235,6 @@ namespace display_device {
               image = std::move(replacement);
               for (const auto window : windows) InvalidateRect(window, nullptr, FALSE);
             }
-          }
-          if (lost) {
-            // Let RTSP end capture before removing the remaining curtains.
-            curtain.visible = false;
           }
           MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
         }

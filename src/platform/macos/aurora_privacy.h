@@ -44,8 +44,9 @@ namespace aurora_privacy {
    */
   bool refresh_artwork(bool reset);
   session_ptr current();
+  /** @brief Whether the initialized filtered capture can still deliver video. */
   bool healthy(const session_ptr &session);
-  /** @brief Whether a filtered frame has reached the capture queue under still-confirmed coverage. */
+  /** @brief Whether the live filtered capture has delivered a frame after curtain startup. */
   bool capture_ready(const session_ptr &session);
   /** @brief Record that the capture worker accepted a real filtered frame. */
   void confirm_capture(const session_ptr &session);

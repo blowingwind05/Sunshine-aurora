@@ -37,7 +37,6 @@ namespace aurora_privacy {
     uint64_t generation {};
     CGDirectDisplayID display {};
     CGWindowID window {};
-    std::atomic<coverage::clock::time_point> last_coverage {coverage::clock::time_point {}};  ///< Start time of the latest verified WindowServer snapshot.
     SCCapture *capture {};
     CMSampleBufferRef first_frame {};
 
@@ -156,7 +155,7 @@ namespace aurora_privacy {
       return result;
     }
 
-    /** @brief Reorder the same window once on a known same-level conflict and refresh the confirmation. */
+    /** @brief Confirm initial coverage, reordering the same window once on a known same-layer conflict. */
     bool confirm_curtain(const session_ptr &session) {
       @autoreleasepool {
         const auto started = coverage::clock::now();
@@ -172,7 +171,6 @@ namespace aurora_privacy {
         if (!covered || !session->lifetime.valid() || !coverage::fresh(started, coverage::clock::now())) {
           return false;
         }
-        session->last_coverage = started;
         return true;
       }
     }
@@ -385,22 +383,17 @@ namespace aurora_privacy {
       auto display_observer = [app_notifications addObserverForName:NSApplicationDidChangeScreenParametersNotification
                                                             object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
       auto space_observer = [workspace_notifications addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
-                                                                object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
+                                                                object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) {
+        if (const auto session = curtain_session.lock(); session && session->lifetime.valid() &&
+            curtain_generation == session->generation && curtain.windowNumber == session->window) {
+          [curtain orderFrontRegardless];
+        }
+      }];
       auto session_observer = [workspace_notifications addObserverForName:NSWorkspaceSessionDidResignActiveNotification
                                                                   object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
       auto sleep_observer = [workspace_notifications addObserverForName:NSWorkspaceWillSleepNotification
                                                                 object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
       NSTimer *timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *) {
-        if (const auto session = curtain_session.lock(); session && session->lifetime.valid()) {
-          const auto last = session->last_coverage.load();
-          const auto now = coverage::clock::now();
-          if (!curtain_matches(session) ||
-              (session->armed && last != coverage::clock::time_point {} &&
-               (!coverage::fresh(last, now) || (now - last >= coverage::snapshot_interval && !confirm_curtain(session))))) {
-            BOOST_LOG(warning) << "Aurora privacy could not confirm local curtain coverage";
-            session->lifetime.invalidate();
-          }
-        }
         if (quitting()) {
           invalidate_curtain();
           [NSApp stop:nil];
@@ -566,13 +559,6 @@ namespace aurora_privacy {
 
   bool healthy(const session_ptr &session) {
     if (!session || !session->lifetime.valid()) {
-      return false;
-    }
-    const auto last = session->last_coverage.load();
-    if (!coverage::fresh(last, coverage::clock::now())) {
-      if (session->lifetime.invalidate()) {
-        BOOST_LOG(warning) << "Aurora privacy curtain coverage confirmation expired";
-      }
       return false;
     }
     if ([session->capture failed]) {
