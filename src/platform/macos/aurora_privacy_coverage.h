@@ -58,6 +58,7 @@ namespace aurora_privacy::coverage {
     std::int64_t layer;
     double alpha;
     rect_t bounds;
+    bool owned_by_window_server = false;  ///< Owner identity verified from the native process path.
   };
 
   /** @brief Whether the curtain covers the display or may be recovered by reordering. */
@@ -82,13 +83,27 @@ namespace aurora_privacy::coverage {
   }
 
   /**
+   * @brief Identify the small recording indicator observed on macOS 27.
+   * @param window The WindowServer entry in front of the curtain.
+   * @param display The display rectangle in Quartz coordinates.
+   * @param curtain_layer The expected curtain layer.
+   * @return Whether the entry has the indicator's exact layer and top-right geometry.
+   */
+  constexpr bool recording_indicator_geometry(const window_t &window, rect_t display, std::int64_t curtain_layer) {
+    const auto &bounds = window.bounds;
+    return window.layer == curtain_layer - 1 && window.alpha == 1 &&
+           bounds.width == 28 && bounds.height == 28 &&
+           bounds.x == display.x + display.width - 27 && bounds.y == display.y + 1;
+  }
+
+  /**
    * @brief Find the exact curtain in a front-to-back onscreen snapshot.
    * @param windows WindowServer snapshot in front-to-back order.
    * @param curtain_id ID used for the ScreenCaptureKit exclusion.
    * @param owner_pid PID of the host process.
    * @param layer Expected maximum window layer.
    * @param display Display bounds in the same Quartz coordinate system.
-   * @return A covered result requires a full-size opaque curtain and no overlapping window in front.
+   * @return A covered result requires a full-size opaque curtain, with only the verified system indicator allowed in front.
    */
   inline result inspect(const std::vector<window_t> &windows, std::uint32_t curtain_id, std::int64_t owner_pid, std::int64_t layer, rect_t display) {
     if (curtain_id == 0 || !valid_rect(display) || display.width == 0 || display.height == 0) {
@@ -107,6 +122,9 @@ namespace aurora_privacy::coverage {
         return same_layer_overlap ? result::same_layer_overlap : result::covered;
       }
       if (window.alpha > 0 && overlaps(window.bounds, display)) {
+        if (window.owned_by_window_server && recording_indicator_geometry(window, display, layer)) {
+          continue;
+        }
         if (window.layer != layer) {
           return result::unconfirmed;
         }
@@ -125,6 +143,22 @@ namespace aurora_privacy::coverage {
       return observe() == result::covered;
     }
     return first == result::covered;
+  }
+
+  /**
+   * @brief Wait for the first verified snapshot after ordering the curtain.
+   * @param confirm_once Attempt to confirm the existing window without weakening coverage checks.
+   * @param wait_for_retry Wait for the next snapshot, or return false on expiry or invalidation.
+   * @return True only after a verified snapshot.
+   */
+  template<class Confirm, class Wait>
+  bool confirm_initial_coverage(Confirm confirm_once, Wait wait_for_retry) {
+    do {
+      if (confirm_once()) {
+        return true;
+      }
+    } while (wait_for_retry());
+    return false;
   }
 
   /** @brief Whether a WindowServer confirmation is recent enough to keep streaming. */

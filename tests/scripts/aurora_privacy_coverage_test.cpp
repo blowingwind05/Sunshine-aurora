@@ -27,6 +27,10 @@ namespace {
   constexpr window_t outside {45, 222, level, 1, {1255, 10, 200, 200}};
   constexpr window_t higher {46, 222, level + 1, 1, screen};
   constexpr window_t lower {47, 222, level - 1, 1, screen};
+  constexpr coverage::rect_t indicator_bounds {screen.x + screen.width - 27, screen.y + 1, 28, 28};
+  constexpr window_t system_indicator {48, 333, level - 1, 1, indicator_bounds, true};
+  constexpr window_t lookalike_indicator {49, 222, level - 1, 1, indicator_bounds};
+  constexpr window_t different_system_window {50, 333, level - 1, 1, {1228, 11, 31, 28}, true};
 
   /** @brief Report a failing fixture and stop the test. */
   void require(bool condition, const char *message) {
@@ -54,6 +58,11 @@ int main() {
     fixture_t {"off-display edge touch", {outside, curtain}, result::covered},
     fixture_t {"higher-layer overlap", {higher, curtain}, result::unconfirmed},
     fixture_t {"inconsistent lower window in front", {lower, curtain}, result::unconfirmed},
+    fixture_t {"verified system recording indicator", {system_indicator, curtain}, result::covered},
+    fixture_t {"indicator does not replace the curtain", {system_indicator}, result::unconfirmed},
+    fixture_t {"ordinary window with same indicator geometry", {lookalike_indicator, curtain}, result::unconfirmed},
+    fixture_t {"other WindowServer window in front", {different_system_window, curtain}, result::unconfirmed},
+    fixture_t {"indicator does not allow other overlap", {system_indicator, overlap, curtain}, result::same_layer_overlap},
     fixture_t {"overlap with missing curtain", {overlap}, result::unconfirmed},
     fixture_t {"replacement ID", {{41, 111, level, 1, screen}}, result::unconfirmed},
     fixture_t {"foreign PID", {{42, 112, level, 1, screen}}, result::unconfirmed},
@@ -88,6 +97,26 @@ int main() {
   check_reorder(result::same_layer_overlap, result::unconfirmed, false, 1);
 
   const coverage::clock::time_point checked {1s};
+  int checks = 0;
+  int waits = 0;
+  const bool delayed_visible = coverage::confirm_initial_coverage(
+    [&] {
+      ++checks;
+      const auto windows = checks == 1 ? std::vector<window_t>{} : std::vector<window_t>{curtain};
+      return coverage::inspect(windows, curtain.id, curtain.owner_pid, level, screen) == result::covered;
+    },
+    [&] { return ++waits == 1; }
+  );
+  require(delayed_visible && checks == 2 && waits == 1, "initial confirmation allows a delayed WindowServer snapshot");
+  checks = waits = 0;
+  const bool never_visible = coverage::confirm_initial_coverage(
+    [&] {
+      ++checks;
+      return coverage::inspect({}, curtain.id, curtain.owner_pid, level, screen) == result::covered;
+    },
+    [&] { return ++waits < 3; }
+  );
+  require(!never_visible && checks == 3 && waits == 3, "missing coverage remains blocked after the verification budget");
   require(!coverage::fresh({}, checked), "missing confirmation");
   require(!coverage::fresh(checked, checked - 1ms), "confirmation from the future");
   require(coverage::fresh(checked, checked), "fresh confirmation");

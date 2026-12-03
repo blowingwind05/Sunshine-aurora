@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <future>
+#include <libproc.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -91,11 +92,18 @@ namespace aurora_privacy {
     /** @brief Verify the current curtain and any intersecting windows in front of it. */
     coverage::result inspect_curtain(const session_ptr &session) {
       if (!curtain_matches(session)) {
+        BOOST_LOG(debug) << "Aurora privacy curtain AppKit state changed: valid=" << session->lifetime.valid()
+                         << ", visible=" << static_cast<bool>(curtain.isVisible) << ", opaque=" << static_cast<bool>(curtain.isOpaque)
+                         << ", alpha=" << curtain.alphaValue << ", level=" << curtain.level
+                         << ", window=" << curtain.windowNumber << ", generation=" << curtain_generation;
         return coverage::result::unconfirmed;
       }
 
       const auto options = static_cast<CGWindowListOption>(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements);
       NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(options, kCGNullWindowID));
+      const auto bounds = CGDisplayBounds(session->display);
+      const coverage::rect_t display {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height};
+      const auto level = CGWindowLevelForKey(kCGMaximumWindowLevelKey);
       std::vector<coverage::window_t> observed;
       for (NSDictionary *info in windows) {
         NSNumber *id_value = info[(__bridge NSString *) kCGWindowNumber];
@@ -106,6 +114,7 @@ namespace aurora_privacy {
         CGRect bounds {};
         if (!id_value || !pid || !layer || !alpha || !rect ||
             !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rect, &bounds)) {
+          BOOST_LOG(debug) << "Aurora privacy couldn't read WindowServer metadata ahead of the curtain";
           return coverage::result::unconfirmed;
         }
         observed.push_back({
@@ -115,10 +124,36 @@ namespace aurora_privacy {
         if (observed.back().id == session->window) {
           break;
         }
+        auto &candidate = observed.back();
+        if (coverage::recording_indicator_geometry(candidate, display, level)) {
+          char path[PROC_PIDPATHINFO_MAXSIZE] {};
+          if (proc_pidpath(pid.intValue, path, sizeof(path)) > 0) {
+            candidate.owned_by_window_server = std::string_view(path) ==
+              "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer";
+          }
+        }
       }
-      const auto bounds = CGDisplayBounds(session->display);
-      return coverage::inspect(observed, session->window, getpid(), CGWindowLevelForKey(kCGMaximumWindowLevelKey),
-                               {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height});
+      const auto result = coverage::inspect(observed, session->window, getpid(), level, display);
+      if (result != coverage::result::covered) {
+        if (observed.empty() || observed.back().id != session->window) {
+          BOOST_LOG(debug) << "Aurora privacy curtain absent from the on-screen window snapshot";
+        } else {
+          const auto &own = observed.back();
+          BOOST_LOG(debug) << "Aurora privacy curtain metadata: pid=" << own.owner_pid << ", layer=" << own.layer
+                           << ", alpha=" << own.alpha << ", bounds=" << own.bounds.x << ',' << own.bounds.y << ','
+                           << own.bounds.width << ',' << own.bounds.height;
+          for (const auto &window : observed) {
+            if (window.id == session->window) break;
+            if (window.alpha > 0 && coverage::overlaps(window.bounds, display) &&
+                !(window.owned_by_window_server && coverage::recording_indicator_geometry(window, display, level))) {
+              BOOST_LOG(debug) << "Aurora privacy overlapping window: pid=" << window.owner_pid << ", layer=" << window.layer
+                               << ", alpha=" << window.alpha << ", bounds=" << window.bounds.x << ',' << window.bounds.y
+                               << ',' << window.bounds.width << ',' << window.bounds.height;
+            }
+          }
+        }
+      }
+      return result;
     }
 
     /** @brief Reorder the same window once on a known same-level conflict and refresh the confirmation. */
@@ -148,9 +183,11 @@ namespace aurora_privacy {
       }
     }
 
+    /** @brief Close the owning curtain; the release worker verifies it is off screen. */
     void remove_curtain(uint64_t generation) {
       if (curtain_generation == generation) {
         [curtain orderOut:nil];
+        [curtain close];
         curtain = nil;
         curtain_artwork = nil;
         curtain_session.reset();
@@ -263,6 +300,35 @@ namespace aurora_privacy {
       return std::clamp(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - coverage::clock::now()), 0ns, limit);
     }
 
+    /**
+     * @brief Verify the curtain before requesting frames from the filtered stream.
+     * @param session The session that owns the visible curtain.
+     * @param deadline The overall activation deadline.
+     * @return Whether WindowServer confirmed complete coverage within the verification budget.
+     */
+    bool wait_for_initial_coverage(const session_ptr &session, coverage::clock::time_point deadline) {
+      const auto verification_deadline = std::min(deadline, coverage::clock::now() + 1s);
+      return coverage::confirm_initial_coverage(
+        [&] {
+          const auto budget = remaining(verification_deadline, 1s);
+          if (!session->lifetime.valid() || budget == 0ns) return false;
+          const auto confirmation = std::make_shared<std::promise<bool>>();
+          auto confirmed = confirmation->get_future();
+          dispatch_async(dispatch_get_main_queue(), ^{
+            confirmation->set_value(confirm_curtain(session));
+          });
+          return confirmed.wait_for(budget) == std::future_status::ready && confirmed.get() &&
+                 session->lifetime.valid() && coverage::clock::now() < verification_deadline;
+        },
+        [&] {
+          const auto pause = remaining(verification_deadline, 50ms);
+          if (!session->lifetime.valid() || pause == 0ns) return false;
+          std::this_thread::sleep_for(pause);
+          return session->lifetime.valid() && coverage::clock::now() < verification_deadline;
+        }
+      );
+    }
+
     /** @brief Select the capture display and exclude the curtain later verified by WindowServer. */
     SCContentFilter *create_filter(const session_ptr &session, coverage::clock::time_point deadline) {
       if (remaining(deadline, 3s) == 0ns) return nil;
@@ -329,7 +395,7 @@ namespace aurora_privacy {
           const auto last = session->last_coverage.load();
           const auto now = coverage::clock::now();
           if (!curtain_matches(session) ||
-              (last != coverage::clock::time_point {} &&
+              (session->armed && last != coverage::clock::time_point {} &&
                (!coverage::fresh(last, now) || (now - last >= coverage::snapshot_interval && !confirm_curtain(session))))) {
             BOOST_LOG(warning) << "Aurora privacy could not confirm local curtain coverage";
             session->lifetime.invalidate();
@@ -409,13 +475,8 @@ namespace aurora_privacy {
       }
 
       // The excluded ID must also be the opaque, unobstructed curtain seen by WindowServer.
-      auto confirmation = std::make_shared<std::promise<bool>>();
-      auto confirmed = confirmation->get_future();
-      dispatch_async(dispatch_get_main_queue(), ^{
-        confirmation->set_value(confirm_curtain(session));
-      });
-      if (confirmed.wait_for(remaining(deadline, 1s)) != std::future_status::ready || !confirmed.get() || !session->lifetime.valid()) {
-        BOOST_LOG(warning) << "Aurora privacy could not verify the excluded curtain before capture";
+      if (!wait_for_initial_coverage(session, deadline)) {
+        BOOST_LOG(warning) << "Aurora privacy could not verify the excluded curtain within its activation budget";
         return {};
       }
       BOOST_LOG(debug) << "Aurora privacy verified excluded curtain window " << session->window;
@@ -428,10 +489,17 @@ namespace aurora_privacy {
       }
       session->first_frame = [session->capture copyLatestSampleBufferWaiting:remaining(deadline, 1s).count()];
       const auto image = session->first_frame ? CMSampleBufferGetImageBuffer(session->first_frame) : nullptr;
-      if (coverage::clock::now() >= deadline || !healthy(session) || !image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
+      if (coverage::clock::now() >= deadline || !image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
           CVPixelBufferGetHeight(image) != static_cast<size_t>(height) ||
           CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
         BOOST_LOG(warning) << "Aurora privacy could not confirm a filtered frame at the negotiated format";
+        return {};
+      }
+
+      // Starting ScreenCaptureKit can briefly change WindowServer's window list.
+      // Check again before publishing a session or delivering any protected frames.
+      if (!wait_for_initial_coverage(session, deadline) || !healthy(session)) {
+        BOOST_LOG(warning) << "Aurora privacy could not confirm the curtain after filtered capture started";
         return {};
       }
 
@@ -452,7 +520,7 @@ namespace aurora_privacy {
       remove_curtain(owned->generation);
       const auto window = owned->window;
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        const auto deadline = coverage::clock::now() + 250ms;
+        const auto deadline = coverage::clock::now() + 750ms;
         auto removed = curtain_is_gone(window);
         while (!removed && coverage::clock::now() < deadline) {
           std::this_thread::sleep_for(10ms);
@@ -464,6 +532,8 @@ namespace aurora_privacy {
             reserved_session.reset();
           }
           owned->armed = false;
+        } else {
+          BOOST_LOG(warning) << "Aurora privacy could not confirm that the curtain was removed";
         }
         owned->removed.set_value(removed);
       });
