@@ -332,7 +332,6 @@ namespace audio {
         // endpoint mute. Only an explicit unmute command does that.
         if (!mute) {
           live_audio->muted.store(route->muted());
-          live_audio->reject(mute);
           return true;
         }
       }
@@ -340,6 +339,7 @@ namespace audio {
         live_audio->muted.store(route->muted());
         return false;
       }
+      live_audio->_windows_mute_intent = mute;
 #elif defined(__APPLE__)
       if (starting && live_audio->_tap && mute == live_audio->muted.load() &&
           live_audio->_tap_channels == stream.channelCount && live_audio->_tap_frames == frame_size) {
@@ -389,14 +389,25 @@ namespace audio {
             const bool requested = live_audio->requested_muted.load();
             // While another capture is attached, keep the existing route pinned.
             const bool applied = live_audio->muted.load();
+#ifdef _WIN32
+            const bool target = reattaching ? live_audio->_windows_mute_intent : requested;
+#else
             const bool target = ref->captures == 1 ? requested : applied;
-            if (!open_live(target, true)) {
+#endif
+            const bool opened = open_live(target, true);
+            if (!opened) {
               const bool fallback = reattaching ? applied : !target;
               if (!mic && ref->captures == 1 && target != fallback) {
                 open_live(fallback, true);
               }
               live_audio->reject(requested);
             }
+#ifdef _WIN32
+            if (opened && requested == applied) {
+              // Publish a local mute change without replacing a queued command.
+              live_audio->reject(requested);
+            }
+#endif
           }
         }
       }
@@ -498,10 +509,21 @@ namespace audio {
             if (managed) {
               const bool applied = live_audio->muted.load();
               const bool requested = live_audio->requested_muted.load();
-              if (!open_live(applied, true) && ref->captures == 1) {
-                if (!mic) open_live(!applied, true);
+#ifdef _WIN32
+              const bool target = live_audio->_windows_mute_intent;
+#else
+              const bool target = applied;
+#endif
+              const bool opened = open_live(target, true);
+              if (!opened && ref->captures == 1) {
+                if (!mic) open_live(!target, true);
                 live_audio->reject(requested);
               }
+#ifdef _WIN32
+              if (opened && requested == applied) {
+                live_audio->reject(requested);
+              }
+#endif
             } else {
               mic = open_legacy_microphone();
             }

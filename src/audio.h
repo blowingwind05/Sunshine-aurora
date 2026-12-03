@@ -241,6 +241,7 @@ namespace audio {
     bool _finished = false;  ///< Whether final teardown has already run.
 #ifdef _WIN32
     std::unique_ptr<detail::windows_live_route_t> _windows_route;  ///< Native route lease.
+    bool _windows_mute_intent = false;  ///< Session-applied mute, independent of an already-muted device.
 #elif defined(__APPLE__)
     std::shared_ptr<platf::mic_t> _tap;  ///< Running Core Audio tap retained through a worker gap.
     int _tap_channels = 0;  ///< Channel count of the retained tap.
