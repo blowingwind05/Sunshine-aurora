@@ -51,6 +51,25 @@ namespace {
   struct DisplayDeviceConfigTest: BaseTest, testing::WithParamInterface<T> {};
 }  // namespace
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+TEST(AuroraVirtualDisplay, UsesCurrentStreamSize) {
+  for (const auto requested : {resolution_t {2560, 1440}, resolution_t {2940, 1912}, resolution_t {1080, 1920}}) {
+    const auto config = display_device::aurora_virtual_display_configuration("virtual", requested.m_width, requested.m_height);
+    ASSERT_TRUE(config.has_value());
+    EXPECT_EQ(config->m_device_id, "virtual");
+    EXPECT_EQ(config->m_device_prep, device_prep_t::EnsureOnlyDisplay);
+    EXPECT_EQ(config->m_resolution, requested);
+    EXPECT_FALSE(config->m_refresh_rate.has_value());
+  }
+}
+
+TEST(AuroraVirtualDisplay, RejectsMissingOutputOrInvalidSize) {
+  EXPECT_FALSE(display_device::aurora_virtual_display_configuration("", 2560, 1440));
+  EXPECT_FALSE(display_device::aurora_virtual_display_configuration("virtual", 0, 1440));
+  EXPECT_FALSE(display_device::aurora_virtual_display_configuration("virtual", 2560, -1));
+}
+#endif
+
 using ParseDeviceId = DisplayDeviceConfigTest<std::pair<std::string, std::string>>;
 INSTANTIATE_TEST_SUITE_P(
   DisplayDeviceConfigTest,

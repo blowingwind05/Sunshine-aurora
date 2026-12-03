@@ -2484,7 +2484,8 @@ namespace stream {
 
     bool aurora_displays_close(session_t &session) {
       if (aurora_displays_owned(session)) return aurora_displays_closed(session);
-      session.privacy_display = display_device::aurora_close_local_displays();
+      const auto &monitor = session.config.monitor;
+      session.privacy_display = display_device::aurora_close_local_displays(monitor.width, monitor.height);
       if (session.privacy_display.empty()) return false;
       // Capture re-enumerates first; the only active display is the selected virtual output.
       mail::man->event<int>(mail::switch_display)->raise(0);

@@ -36,6 +36,7 @@
   #if defined(AURORA_SUNSHINE_HOST)
     #include "AuroraHostPrivacyOverlay.h"
     #include <atomic>
+    #include <display_device/windows/win_api_utils.h>
     #include <future>
     #include <set>
     #include <thread>
@@ -987,11 +988,16 @@ namespace display_device {
     return devices;
   }
 
-  bool aurora_only_display_active(const std::string &device_id) {
+  bool aurora_only_display_active(const std::string &device_id, std::optional<Resolution> resolution) {
     if (device_id.empty()) return false;
     const WinApiLayer win;
     const auto paths = win.queryDisplayConfig(QueryType::Active);
-    return paths && paths->m_paths.size() == 1 && win.getDeviceId(paths->m_paths.front()) == device_id;
+    if (!paths || paths->m_paths.size() != 1) return false;
+    const auto &path = paths->m_paths.front();
+    if (win.getDeviceId(path) != device_id) return false;
+    if (!resolution) return true;
+    const auto *mode = win_utils::getSourceMode(win_utils::getSourceIndex(path, paths->m_modes), paths->m_modes);
+    return mode && mode->width == resolution->m_width && mode->height == resolution->m_height;
   }
 
   bool aurora_restore_local_displays() {
@@ -1003,7 +1009,16 @@ namespace display_device {
     return false;
   }
 
-  std::string aurora_close_local_displays() {
+  std::optional<SingleDisplayConfiguration> aurora_virtual_display_configuration(const std::string &device_id, int width, int height) {
+    if (device_id.empty() || width <= 0 || height <= 0) return {};
+    return SingleDisplayConfiguration {
+      .m_device_id = device_id,
+      .m_device_prep = SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay,
+      .m_resolution = Resolution {static_cast<unsigned int>(width), static_cast<unsigned int>(height)},
+    };
+  }
+
+  std::string aurora_close_local_displays(int width, int height) {
     const auto virtual_displays = aurora_virtual_displays();
     if (virtual_displays.empty()) return {};
 
@@ -1012,19 +1027,18 @@ namespace display_device {
       if (left.m_info.has_value() != right.m_info.has_value()) return !left.m_info.has_value();
       return left.m_device_id < right.m_device_id;
     });
-    const SingleDisplayConfiguration config {
-      .m_device_id = selected->m_device_id,
-      .m_device_prep = SingleDisplayConfiguration::DevicePreparation::EnsureOnlyDisplay,
-    };
+    const auto config = aurora_virtual_display_configuration(selected->m_device_id, width, height);
+    if (!config) return {};
     bool applied = false;
     {
       std::lock_guard lock {DD_DATA.mutex};
       if (!DD_DATA.sm_instance) return {};
-      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings) { return settings.applySettings(config); });
+      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings) { return settings.applySettings(*config); });
       applied = result == SettingsManagerInterface::ApplyResult::Ok;
     }
-    if (applied && aurora_only_display_active(config.m_device_id)) return config.m_device_id;
+    if (applied && aurora_only_display_active(config->m_device_id, config->m_resolution)) return config->m_device_id;
 
+    BOOST_LOG(warning) << "Virtual output could not match the current video size " << width << 'x' << height << "; restoring the display layout.";
     std::ignore = aurora_restore_local_displays();
     return {};
   }

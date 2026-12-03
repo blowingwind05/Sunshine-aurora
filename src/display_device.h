@@ -150,8 +150,28 @@ namespace display_device {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   [[nodiscard]] EnumeratedDeviceList aurora_virtual_displays();
   [[nodiscard]] bool aurora_display_ready();
-  [[nodiscard]] bool aurora_only_display_active(const std::string &device_id);
-  [[nodiscard]] std::string aurora_close_local_displays();
+  /**
+   * @brief Check that the requested output is the only active display.
+   * @param device_id ID of the virtual output.
+   * @param resolution Optional source size to verify after applying a mode.
+   * @return Whether the topology and optional source size match.
+   */
+  [[nodiscard]] bool aurora_only_display_active(const std::string &device_id, std::optional<Resolution> resolution = std::nullopt);
+  /**
+   * @brief Configure a virtual display for the session's negotiated video size.
+   * @param device_id ID of the virtual output.
+   * @param width Negotiated video width in pixels.
+   * @param height Negotiated video height in pixels.
+   * @return A configuration for the specified output and size, if valid.
+   */
+  [[nodiscard]] std::optional<SingleDisplayConfiguration> aurora_virtual_display_configuration(const std::string &device_id, int width, int height);
+  /**
+   * @brief Switch the desktop to a virtual output using the current video size.
+   * @param width Negotiated video width in pixels.
+   * @param height Negotiated video height in pixels.
+   * @return ID of the active virtual output, or an empty string on failure.
+   */
+  [[nodiscard]] std::string aurora_close_local_displays(int width, int height);
   [[nodiscard]] bool aurora_restore_local_displays();
   [[nodiscard]] bool aurora_screensaver_supported();
   [[nodiscard]] bool aurora_wgc_capture_selected();
