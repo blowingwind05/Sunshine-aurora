@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -34,12 +35,13 @@ namespace aurora::session_safety {
   }
 
   /** @brief Mutations allowed over the authenticated session control endpoint. */
-  enum class action_t { status, mute_on, mute_off, restore_on, restore_off, lock_on, lock_off, finish };
+  enum class action_t { status, mute_on, mute_off, restore_on, restore_off, lock_on, lock_off, finish, gain_status, gain_set };
 
   /** @brief Validated session control request. */
   struct request_t {
     std::string_view id;  ///< Session ID from the encrypted launch or resume request.
     action_t action;  ///< Requested operation.
+    unsigned gain = 100;  ///< Capture gain percentage for gain_set.
   };
 
   /** @brief Decode the bounded control query. */
@@ -67,6 +69,16 @@ namespace aurora::session_safety {
     if (action == "lock-on") return request_t {id, action_t::lock_on};
     if (action == "lock-off") return request_t {id, action_t::lock_off};
     if (action == "finish") return request_t {id, action_t::finish};
+    if (action == "gain-status") return request_t {id, action_t::gain_status};
+    if (action.starts_with("gain-")) {
+      const auto digits = action.substr(5);
+      if (digits.empty() || digits.size() > 3 || (digits.size() > 1 && digits.front() == '0')) return std::nullopt;
+      unsigned gain = 0;
+      const auto [ptr, error] = std::from_chars(digits.data(), digits.data() + digits.size(), gain);
+      if (error == std::errc {} && ptr == digits.data() + digits.size() && gain <= 100) {
+        return request_t {id, action_t::gain_set, gain};
+      }
+    }
     return std::nullopt;
   }
 
@@ -213,6 +225,12 @@ namespace aurora::session_safety {
         case action_t::finish:
           session.finish_requested = true;
           break;
+        case action_t::gain_set:
+          if (request.gain > 100) return "rejected";
+          audio.capture_gain.store(request.gain, std::memory_order_relaxed);
+          [[fallthrough]];
+        case action_t::gain_status:
+          return "gain " + std::to_string(audio.capture_gain.load(std::memory_order_relaxed));
       }
       const bool reporting_mute = request.action == action_t::status || request.action == action_t::mute_on
                                  || request.action == action_t::mute_off;

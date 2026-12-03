@@ -22,6 +22,13 @@ namespace {
     ASSERT_TRUE(request);
     EXPECT_EQ(request->id, id);
     EXPECT_EQ(request->action, safety::action_t::mute_off);
+    EXPECT_FALSE(safety::parse("session=ab000000000000000000000000000000&action=gain-00", true));
+    EXPECT_FALSE(safety::parse("session=ab000000000000000000000000000000&action=gain-101", true));
+    EXPECT_FALSE(safety::parse("session=ab000000000000000000000000000000&action=gain-32&extra=1", true));
+    auto gain = safety::parse("session=ab000000000000000000000000000000&action=gain-32", true);
+    ASSERT_TRUE(gain);
+    EXPECT_EQ(gain->action, safety::action_t::gain_set);
+    EXPECT_EQ(gain->gain, 32u);
   }
 
   TEST(AuroraSessionSafety, KeepsConfirmedPolicyThroughSameClientResume) {
@@ -32,6 +39,9 @@ namespace {
     state->streaming.store(true);
     EXPECT_EQ(registry.command("other-client", {id, safety::action_t::finish}), "unavailable");
     EXPECT_EQ(registry.command(owner, {"cd000000000000000000000000000000", safety::action_t::finish}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 100");
+    EXPECT_EQ(registry.command("other-client", {id, safety::action_t::gain_set, 5}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_set, 32}), "gain 32");
 
     // Record test policy without changing the machine's actual outputs.
     state->restore_audio = false;
@@ -44,6 +54,7 @@ namespace {
 
     registry.expire(*abandoned);
     state->streaming.store(true);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 32");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::lock_off}).substr(0, 3), "ok ");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::restore_on}).substr(0, 3), "ok ");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::finish}).substr(0, 3), "ok ");

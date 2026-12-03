@@ -19,6 +19,7 @@
 #include <synchapi.h>
 
 // local includes
+#include "aurora_output_mute.h"
 #include "src/audio.h"
 #include "src/config.h"
 #include "src/logging.h"
@@ -1609,214 +1610,118 @@ namespace audio::detail {
 
     using endpoint_volume_t = util::safe_ptr<IAudioEndpointVolume, Release<IAudioEndpointVolume>>;  ///< WASAPI endpoint mute interface.
 
-    /**
-     * @brief Saved and owned output assignments for a single Windows render role.
-     */
-    struct render_role_t {
-      std::wstring original;  ///< Default endpoint when the logical stream began.
-      std::wstring owned;  ///< Last endpoint assigned by the live audio route.
-    };
-
-    /**
-     * @brief Route host output to a silent endpoint while capturing its unmodified loopback audio.
-     */
+    /** @brief Capture the selected endpoint and manage only the Windows mute bits. */
     class windows_route_t: public windows_live_route_t {
+      /** @brief Connect the session lease to verified Windows endpoint mute operations. */
+      auto mute_controls() const {
+        const auto volume = [this](const std::wstring &id) {
+          endpoint_volume_t endpoint_volume;
+          device_t endpoint;
+          if (SUCCEEDED(control.device_enum->GetDevice(id.c_str(), &endpoint))) {
+            endpoint->Activate(IID_IAudioEndpointVolume, CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&endpoint_volume));
+          }
+          return endpoint_volume;
+        };
+        const auto read = [volume](const std::wstring &id) -> std::optional<bool> {
+          auto endpoint = volume(id);
+          BOOL muted {};
+          if (!endpoint || FAILED(endpoint->GetMute(&muted))) return {};
+          return muted != FALSE;
+        };
+        const auto write = [volume](const std::wstring &id, bool requested) {
+          auto endpoint = volume(id);
+          BOOL muted {};
+          return endpoint && SUCCEEDED(endpoint->SetMute(requested, nullptr)) &&
+                 SUCCEEDED(endpoint->GetMute(&muted)) && (muted != FALSE) == requested;
+        };
+        return std::pair {read, write};
+      }
+
     public:
-      windows_route_t(audio_control_t &control, std::wstring physical, std::wstring silent):
+      windows_route_t(audio_control_t &control, std::string configured_sink):
           control {control},
-          physical {std::move(physical)},
-          silent {std::move(silent)} {
-      }
+          configured_sink {std::move(configured_sink)} {}
 
-      /**
-       * @brief Save every default render role before routing and probe the original outputs.
-       * @return True if the original assignments can be captured for later restoration.
-       */
-      bool save() {
-        keep_muted_supported = true;
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          auto &role = roles[i];
-          role.original = default_id(static_cast<ERole>(i));
-          if (role.original.empty()) {
-            return false;
-          }
-          auto volume = physical_volume(role.original);
-          BOOL was_muted {};
-          if (!volume || FAILED(volume->GetMute(&was_muted))) {
-            keep_muted_supported = false;
-          }
-        }
-
-        return true;
-      }
-
-      std::unique_ptr<platf::mic_t> open(bool mute, const live_capture_format_t &format) override {
-        const auto &target = mute ? silent : physical;
-        // Changing a virtual format invalidates existing WASAPI clients on that
-        // endpoint. Do this once, before the first live loopback binds to it.
-        if (mute && virtual_format_channels != format.channels) {
-          auto layout = std::find_if(std::begin(formats), std::end(formats), [&](const auto &entry) {
-            return entry.channel_count == format.channels;
-          });
-          if (layout == std::end(formats) || !control.set_format("virtual-"s + layout->name + utf_utils::to_utf8(silent))) {
-            return nullptr;
-          }
-          virtual_format_channels = format.channels;
-        }
-
+      std::unique_ptr<platf::mic_t> open(const live_capture_format_t &format) override {
         device_t endpoint;
-        if (FAILED(control.device_enum->GetDevice(target.c_str(), &endpoint))) {
-          return nullptr;
+        if (!configured_sink.empty()) {
+          endpoint = control.get_sink_device(configured_sink);
+          if (!endpoint) return {};
         }
 
         auto mic = std::make_unique<mic_wasapi_t>();
-        if (mic->init(format.rate, format.frames, format.channels, format.continuous, std::move(endpoint), false) ||
-            !select_defaults(mute)) {
-          return nullptr;
+        if (mic->init(format.rate, format.frames, format.channels, format.continuous, std::move(endpoint), false)) {
+          return {};
         }
-
-        // Reopen on external endpoint changes so capture and playback stay on
-        // the same route. Ignore the notification queued by our own selection.
-        mic->endpt_notification.check_default_render_device_changed();
+        // Recheck the mute lease when Windows changes a default output, including
+        // when capture itself is pinned to the user's configured device.
         mic->follows_default_device = true;
+        const auto [read, write] = mute_controls();
+        const auto outputs = current_outputs();
+        if (!outputs.empty() && !mute_lease.release_except(outputs, read, write)) {
+          BOOST_LOG(warning) << "Couldn't restore a previous host output mute state";
+        }
         return mic;
       }
 
-      bool muted() const override {
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          if (default_id(static_cast<ERole>(i)) != silent) {
-            return false;
-          }
+      bool set_muted(bool requested) override {
+        const auto outputs = current_outputs();
+        const auto [read, write] = mute_controls();
+        const bool applied = mute_lease.apply(outputs, requested, read, write);
+        if (!outputs.empty() && !mute_lease.release_except(outputs, read, write)) {
+          BOOST_LOG(warning) << "Couldn't restore a previous host output mute state";
         }
-        return true;
+        return applied;
+      }
+
+      bool muted() const override {
+        const auto outputs = current_outputs();
+        const auto read = mute_controls().first;
+        return !outputs.empty() && std::ranges::all_of(outputs, [&](const auto &output) {
+          return read(output).value_or(false);
+        });
       }
 
       bool can_keep_muted() const override {
-        return keep_muted_supported;
+        const auto outputs = current_outputs();
+        const auto read = mute_controls().first;
+        return !outputs.empty() && std::ranges::all_of(outputs, [&](const auto &output) {
+          return read(output).has_value();
+        });
       }
 
       bool finish(bool keep_muted) override {
-        const bool kept = keep_muted && keep_muted_supported && mute_saved_outputs();
-        if (keep_muted && !kept) {
-          BOOST_LOG(warning) << "Couldn't keep the saved host output muted";
+        const auto [read, write] = mute_controls();
+        const auto keep = keep_muted ? current_outputs() : windows_mute_lease::output_ids {};
+        if (!mute_lease.release_except(keep, read, write)) {
+          BOOST_LOG(warning) << "Couldn't restore the host output mute state";
         }
-
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          auto &role = roles[i];
-          const auto kind = static_cast<ERole>(i);
-          if (!role.owned.empty() && role.owned != role.original && default_id(kind) == role.owned &&
-              FAILED(control.policy->SetDefaultEndpoint(role.original.c_str(), kind))) {
-            BOOST_LOG(warning) << "Couldn't restore host audio output for role "sv << i;
-          }
-        }
-        return kept;
+        return keep_muted && muted();
       }
 
     private:
-      /**
-       * @brief Read the current render endpoint ID for a Windows role.
-       * @param role Windows render role.
-       * @return Endpoint ID, or empty if the role has no default.
-       */
-      std::wstring default_id(ERole role) const {
-        device_t endpoint;
-        if (FAILED(control.device_enum->GetDefaultAudioEndpoint(eRender, role, &endpoint))) {
-          return {};
+      /** @brief Find the distinct render endpoints used by Windows or explicitly captured. */
+      windows_mute_lease::output_ids current_outputs() const {
+        windows_mute_lease::output_ids outputs;
+        const auto add = [&](IMMDevice *endpoint) {
+          wstring_t id;
+          if (endpoint && SUCCEEDED(endpoint->GetId(&id)) && id && std::ranges::find(outputs, id.get()) == outputs.end()) {
+            outputs.emplace_back(id.get());
+          }
+        };
+        for (int i = 0; i < ERole_enum_count; ++i) {
+          device_t endpoint;
+          if (SUCCEEDED(control.device_enum->GetDefaultAudioEndpoint(eRender, static_cast<ERole>(i), &endpoint))) {
+            add(endpoint.get());
+          }
         }
-
-        wstring_t id;
-        if (FAILED(endpoint->GetId(&id)) || !id) {
-          return {};
-        }
-        return id.get();
+        if (!configured_sink.empty()) add(control.get_sink_device(configured_sink).get());
+        return outputs;
       }
 
-      /**
-       * @brief Activate binary endpoint mute on a saved physical output.
-       * @param id Saved render endpoint ID.
-       * @return Endpoint volume interface, or empty when unavailable.
-       */
-      endpoint_volume_t physical_volume(const std::wstring &id) const {
-        endpoint_volume_t volume;
-        device_t endpoint;
-        if (id != silent && SUCCEEDED(control.device_enum->GetDevice(id.c_str(), &endpoint))) {
-          endpoint->Activate(IID_IAudioEndpointVolume, CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&volume));
-        }
-        return volume;
-      }
-
-      /**
-       * @brief Set the render roles together and roll back any partially applied change.
-       * @param mute Route all output roles to the silent endpoint.
-       * @return True when all roles point to the requested endpoints.
-       */
-      bool select_defaults(bool mute) {
-        std::array<std::wstring, ERole_enum_count> previous;
-        std::array<std::wstring, ERole_enum_count> target;
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          previous[i] = default_id(static_cast<ERole>(i));
-          target[i] = mute ? silent : (physical == roles[eConsole].original ? roles[i].original : physical);
-          if (previous[i].empty()) {
-            return false;
-          }
-        }
-
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          if (previous[i] == target[i]) {
-            continue;
-          }
-
-          if (FAILED(control.policy->SetDefaultEndpoint(target[i].c_str(), static_cast<ERole>(i)))) {
-            BOOST_LOG(warning) << "Couldn't change host audio output for role "sv << i;
-            for (std::size_t j = 0; j < i; ++j) {
-              if (previous[j] != target[j] && FAILED(control.policy->SetDefaultEndpoint(previous[j].c_str(), static_cast<ERole>(j)))) {
-                roles[j].owned = target[j];
-                BOOST_LOG(warning) << "Couldn't roll back host audio output for role "sv << j;
-              }
-            }
-            return false;
-          }
-        }
-
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          if (previous[i] != target[i]) {
-            roles[i].owned = target[i];
-          }
-        }
-        return true;
-      }
-
-      /**
-       * @brief Persist endpoint mute on the saved physical outputs, before restoring default routing.
-       * @return True if every saved output was muted successfully.
-       */
-      bool mute_saved_outputs() const {
-        std::array<endpoint_volume_t, ERole_enum_count> volumes;
-        std::array<BOOL, ERole_enum_count> previous {};
-        for (std::size_t i = 0; i < roles.size(); ++i) {
-          volumes[i] = physical_volume(roles[i].original);
-          if (!volumes[i] || FAILED(volumes[i]->GetMute(&previous[i]))) {
-            return false;
-          }
-        }
-        for (std::size_t i = 0; i < volumes.size(); ++i) {
-          BOOL muted {};
-          if (FAILED(volumes[i]->SetMute(TRUE, nullptr)) || FAILED(volumes[i]->GetMute(&muted)) || !muted) {
-            for (std::size_t j = 0; j <= i; ++j) {
-              volumes[j]->SetMute(previous[j], nullptr);
-            }
-            return false;
-          }
-        }
-        return true;
-      }
-
-      audio_control_t &control;  ///< Shared audio controller kept alive by the logical stream.
-      std::wstring physical;  ///< Physical endpoint ID selected for host playback.
-      std::wstring silent;  ///< Silent render endpoint ID.
-      std::array<render_role_t, ERole_enum_count> roles;  ///< Windows render-role assignments.
-      int virtual_format_channels = 0;  ///< Configured layout of the silent endpoint.
-      bool keep_muted_supported = false;  ///< Whether the saved endpoints expose binary mute.
+      audio_control_t &control;  ///< Shared Windows audio controller.
+      std::string configured_sink;  ///< Optional capture endpoint override.
+      windows_mute_lease mute_lease;  ///< Original mute state of endpoints changed by this session.
     };
   }  // namespace
 
@@ -1832,25 +1737,9 @@ namespace audio::detail {
     return mic;
   }
 
-  std::unique_ptr<windows_live_route_t> make_live_windows_route(platf::audio_control_t &base, const std::string &physical, const std::string &virtual_sink) {
+  std::unique_ptr<windows_live_route_t> make_live_windows_route(platf::audio_control_t &base, const std::string &configured_sink) {
     auto &control = static_cast<platf::audio::audio_control_t &>(base);
-    auto host = control.get_sink_device(physical);
-    auto silent = control.get_sink_device(virtual_sink);
-    if (!host || !silent) {
-      return nullptr;
-    }
-
-    platf::audio::wstring_t host_id;
-    platf::audio::wstring_t silent_id;
-    if (FAILED(host->GetId(&host_id)) || FAILED(silent->GetId(&silent_id)) ||
-        !host_id || !silent_id || std::wstring_view {host_id.get()} == silent_id.get()) {
-      return nullptr;
-    }
-
-    auto route = std::make_unique<windows_route_t>(control, host_id.get(), silent_id.get());
-    if (!route->save()) {
-      return nullptr;
-    }
-    return route;
+    return std::make_unique<windows_route_t>(control, configured_sink);
   }
+
 }  // namespace audio::detail

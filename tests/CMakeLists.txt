@@ -181,6 +181,8 @@ endif ()
 list(FILTER TEST_SOURCES EXCLUDE REGEX "/tests/scripts/")
 
 if(WIN32 AND AURORA_SUNSHINE_HOST)
+    add_executable(test_aurora_windows_audio_mute scripts/aurora_windows_audio_mute_test.cpp)
+    add_test(NAME aurora_windows_audio_mute COMMAND test_aurora_windows_audio_mute)
     add_executable(test_aurora_windows_session_displays scripts/aurora_windows_session_displays_test.cpp)
     target_link_libraries(test_aurora_windows_session_displays PRIVATE aurora_sunshine_engine)
     add_test(NAME aurora_windows_session_displays COMMAND test_aurora_windows_session_displays)

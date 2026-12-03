@@ -323,12 +323,23 @@ namespace audio {
     auto open_live = [&](bool mute, [[maybe_unused]] bool starting) -> bool {
 #ifdef _WIN32
       auto &route = live_audio->_windows_route;
-      auto replacement = route->open(mute, live_format);
-      if (!replacement) {
+      if (starting) {
+        auto replacement = route->open(live_format);
+        if (!replacement) return false;
+        mic = std::move(replacement);
+        live_audio->_can_keep_muted.store(route->can_keep_muted());
+        // Opening an audible stream does not override the user's existing
+        // endpoint mute. Only an explicit unmute command does that.
+        if (!mute) {
+          live_audio->muted.store(route->muted());
+          live_audio->reject(mute);
+          return true;
+        }
+      }
+      if (!route->set_muted(mute)) {
         live_audio->muted.store(route->muted());
         return false;
       }
-      mic = std::move(replacement);
 #elif defined(__APPLE__)
       if (starting && live_audio->_tap && mute == live_audio->muted.load() &&
           live_audio->_tap_channels == stream.channelCount && live_audio->_tap_frames == frame_size) {
@@ -359,8 +370,8 @@ namespace audio {
         live_audio->_attached = true;
         if (ref->live_owner == live_audio.get() || (ref->captures == 1 && !ref->live_owner && !ref->restore_sink)) {
 #ifdef _WIN32
-          if (!live_audio->_windows_route && !physical.empty() && !virtual_sink.empty()) {
-            live_audio->_windows_route = detail::make_live_windows_route(*control, physical, virtual_sink);
+          if (!live_audio->_windows_route) {
+            live_audio->_windows_route = detail::make_live_windows_route(*control, config::audio.sink);
           }
           managed = static_cast<bool>(live_audio->_windows_route);
 #elif defined(__APPLE__)
@@ -372,9 +383,7 @@ namespace audio {
               live_audio->_context = get_audio_ctx_ref();
             }
             ref->live_owner = live_audio.get();
-#ifdef _WIN32
-            live_audio->_can_keep_muted.store(live_audio->_windows_route->can_keep_muted());
-#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
             live_audio->_can_keep_muted.store(platf::aurora_safety::output_mute_available());
 #endif
             const bool requested = live_audio->requested_muted.load();
@@ -383,7 +392,7 @@ namespace audio {
             const bool target = ref->captures == 1 ? requested : applied;
             if (!open_live(target, true)) {
               const bool fallback = reattaching ? applied : !target;
-              if (ref->captures == 1 && target != fallback) {
+              if (!mic && ref->captures == 1 && target != fallback) {
                 open_live(fallback, true);
               }
               live_audio->reject(requested);
@@ -397,9 +406,14 @@ namespace audio {
       std::lock_guard lock {ref->capture_mutex};
       const bool use_virtual = !virtual_sink.empty() && (!host_audio || physical.empty());
       const auto &sink = use_virtual ? virtual_sink : physical;
+#ifdef _WIN32
+      const bool managed_connection = static_cast<bool>(live_audio);
+#else
+      constexpr bool managed_connection = false;
+#endif
       // Only the first legacy stream selects the shared default. An Aurora route
       // stays owned across a physical detach, including when a legacy client joins.
-      if (!ref->live_owner && !ref->sink_flag->exchange(true)) {
+      if (!managed_connection && !ref->live_owner && !ref->sink_flag->exchange(true)) {
         ref->restore_sink = ref->sink.host != sink;
         if (ref->restore_sink && control->set_sink(sink)) {
           return;
@@ -449,7 +463,11 @@ namespace audio {
         std::lock_guard lock {ref->capture_mutex};
         const bool exclusive = ref->captures == 1;
         const bool requested = live_audio->requested_muted.load();
-        live_audio->available.store(exclusive);
+        live_audio->available.store(exclusive
+#ifdef _WIN32
+                                   && live_audio->_can_keep_muted.load()
+#endif
+        );
         if (requested != live_audio->muted.load() && (!exclusive || !open_live(requested, false))) {
           live_audio->reject(requested);
         }
@@ -458,6 +476,13 @@ namespace audio {
       std::vector<float> sample_buffer(samples_per_frame);
       switch (mic->sample(sample_buffer)) {
         case platf::capture_e::ok:
+          if (attached) {
+            const auto gain = live_audio->capture_gain.load(std::memory_order_relaxed);
+            if (gain != 100) {
+              const float factor = gain / 100.0f;
+              for (auto &sample : sample_buffer) sample *= factor;
+            }
+          }
           samples->raise(std::move(sample_buffer));
           break;
         case platf::capture_e::timeout:
@@ -474,7 +499,7 @@ namespace audio {
               const bool applied = live_audio->muted.load();
               const bool requested = live_audio->requested_muted.load();
               if (!open_live(applied, true) && ref->captures == 1) {
-                open_live(!applied, true);
+                if (!mic) open_live(!applied, true);
                 live_audio->reject(requested);
               }
             } else {

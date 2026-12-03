@@ -121,23 +121,29 @@ namespace audio {
     };
 
     /**
-     * @brief Native ownership of the Windows physical and virtual output routes.
+     * @brief Native loopback and mute ownership for the active Windows render outputs.
      */
     class windows_live_route_t {
     public:
       virtual ~windows_live_route_t() = default;
 
       /**
-       * @brief Open loopback and apply the requested output route.
-       * @param mute Whether to route to the virtual output.
+       * @brief Open loopback on the current or explicitly configured endpoint.
        * @param format Capture format for the new loopback worker.
        * @return Open microphone, or empty on failure.
        */
-      virtual std::unique_ptr<platf::mic_t> open(bool mute, const live_capture_format_t &format) = 0;
+      virtual std::unique_ptr<platf::mic_t> open(const live_capture_format_t &format) = 0;
 
       /**
-       * @brief Check whether default render roles all currently point to the virtual endpoint.
-       * @return True while the virtual route is applied.
+       * @brief Apply mute on the current output devices.
+       * @param mute Desired endpoint mute.
+       * @return Whether Windows confirmed the state for all outputs.
+       */
+      virtual bool set_muted(bool mute) = 0;
+
+      /**
+       * @brief Check whether all current render outputs are muted.
+       * @return True when all outputs report endpoint mute.
        */
       virtual bool muted() const = 0;
 
@@ -148,8 +154,8 @@ namespace audio {
       virtual bool can_keep_muted() const = 0;
 
       /**
-       * @brief Release the route and restore the saved output assignments.
-       * @param keep_muted Mute the saved physical endpoints before restoring their routes.
+       * @brief Restore endpoint mute bits changed by this session.
+       * @param keep_muted Retain the mute of outputs still in use when ending the session.
        * @return True if endpoint mute was successfully kept on release.
        */
       virtual bool finish(bool keep_muted) = 0;
@@ -163,13 +169,12 @@ namespace audio {
     std::unique_ptr<platf::deinit_t> init_live_windows_worker(bool capture_priority);
 
     /**
-     * @brief Save the current physical routing and validate both output choices.
+     * @brief Create a live Windows output-mute and loopback controller.
      * @param control Shared Windows audio controller.
-     * @param physical Host output used when local playback is enabled.
-     * @param virtual_sink Silent virtual output used for local mute.
-     * @return Route owner, or empty when either choice is unavailable.
+     * @param configured_sink Optional explicit capture endpoint.
+     * @return Controller for the Windows audio worker.
      */
-    std::unique_ptr<windows_live_route_t> make_live_windows_route(platf::audio_control_t &control, const std::string &physical, const std::string &virtual_sink);
+    std::unique_ptr<windows_live_route_t> make_live_windows_route(platf::audio_control_t &control, const std::string &configured_sink);
 
     /**
      * @brief Open loopback on the active default output while another stream owns routing.
@@ -203,6 +208,7 @@ namespace audio {
     std::atomic_bool available {false};  ///< An attached worker can currently change local playback.
     std::atomic_bool muted {false};  ///< Last applied local playback state, including across a detach.
     std::atomic_bool requested_muted {false};  ///< Desired state written by the session controller.
+    std::atomic_uint capture_gain {100};  ///< Capture level as a percentage of the source samples.
 
     /**
      * @brief Check whether a muted session can leave its saved host output muted when it ends.
