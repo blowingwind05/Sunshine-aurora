@@ -142,6 +142,7 @@ namespace aurora::session_safety {
         return {};
       }
       session_->streaming.store(false);
+      session_->audio->initialized.store(false);
       if (playbacks_) {
         settle(false);
         return {};
@@ -188,7 +189,9 @@ namespace aurora::session_safety {
         settle(true);
         return "ok 0 1 0 0 0 0";
       }
-      if (playbacks_ != 1 || session.transports != 1 || !session.streaming.load()) {
+      const bool streaming = session.streaming.load(std::memory_order_acquire);
+      const bool readonly = request.action == action_t::status || request.action == action_t::gain_status;
+      if (playbacks_ != 1 || session.transports != 1 || (!streaming && !readonly)) {
         return "unavailable";
       }
       if (session.finish_requested && request.action != action_t::finish && request.action != action_t::status) {
@@ -196,6 +199,8 @@ namespace aurora::session_safety {
       }
 
       auto &audio = *session.audio;
+      const bool starting = request.action == action_t::status &&
+                            (!streaming || !audio.initialized.load(std::memory_order_acquire));
       const bool mute_available = audio.available.load();
       const bool keep_muted_available = mute_available && audio.keep_muted_available();
       const bool lock_available = platf::aurora_safety::lock_available();
@@ -235,7 +240,7 @@ namespace aurora::session_safety {
       const bool reporting_mute = request.action == action_t::status || request.action == action_t::mute_on
                                  || request.action == action_t::mute_off;
       const bool muted = audio.muted.load();
-      if (reporting_mute) {
+      if (reporting_mute && !starting) {
         if (mute_available && audio.requested_muted.load() != muted) {
           return "pending";
         }
@@ -246,10 +251,10 @@ namespace aurora::session_safety {
         }
       }
 
-      const char reply[] {'o', 'k', ' ', digit(muted), ' ', digit(session.restore_audio), ' ',
+      const char reply[] {digit(muted), ' ', digit(session.restore_audio), ' ',
                           digit(session.lock_on_end), ' ', digit(mute_available), ' ', digit(keep_muted_available), ' ',
                           digit(lock_available)};
-      return std::string(reply, sizeof(reply));
+      return std::string(starting ? "starting " : "ok ").append(reply, sizeof(reply));
     }
 
   private:

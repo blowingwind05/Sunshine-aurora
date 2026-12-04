@@ -867,7 +867,7 @@ namespace rtsp_stream {
         if (stream::session::client_cert(*owner) != cert) {
           return "unavailable";
         }
-        bitrate = stream::session::live_bitrate(*owner);
+        bitrate = stream::session::live_bitrate(*owner, !request.token.empty());
         if (!bitrate) {
           return "unavailable";
         }

@@ -2557,10 +2557,10 @@ namespace stream {
 #endif
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    aurora::video_bitrate::control_t *live_bitrate(session_t &session) {
+    aurora::video_bitrate::control_t *live_bitrate(session_t &session, bool requires_video) {
       return session.video.bitrate && session.encrypted_rtsp &&
              session.state.load(std::memory_order_acquire) == state_e::RUNNING &&
-             session.sent_video_frame.load(std::memory_order_acquire)
+             (!requires_video || session.sent_video_frame.load(std::memory_order_acquire))
                ? &*session.video.bitrate
                : nullptr;
     }

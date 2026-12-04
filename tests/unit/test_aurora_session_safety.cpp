@@ -35,8 +35,16 @@ namespace {
     safety::sessions_t registry;
     const auto state = registry.attach(owner, id, false);
     ASSERT_TRUE(state);
-    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}).substr(0, 9), "starting ");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 100");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_set, 10}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::lock_on}), "unavailable");
+    EXPECT_EQ(registry.command("other-client", {id, safety::action_t::status}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {"cd000000000000000000000000000000", safety::action_t::gain_status}), "unavailable");
     state->streaming.store(true);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}).substr(0, 9), "starting ");
+    state->audio->initialized.store(true);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}).substr(0, 3), "ok ");
     EXPECT_EQ(registry.command("other-client", {id, safety::action_t::finish}), "unavailable");
     EXPECT_EQ(registry.command(owner, {"cd000000000000000000000000000000", safety::action_t::finish}), "unavailable");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 100");
@@ -53,8 +61,10 @@ namespace {
     EXPECT_FALSE(resumed->audio->requested_muted.load());
 
     registry.expire(*abandoned);
-    state->streaming.store(true);
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 32");
+    state->streaming.store(true);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}).substr(0, 9), "starting ");
+    state->audio->initialized.store(true);
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::lock_off}).substr(0, 3), "ok ");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::restore_on}).substr(0, 3), "ok ");
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::finish}).substr(0, 3), "ok ");

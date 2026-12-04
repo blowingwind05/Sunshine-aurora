@@ -135,7 +135,7 @@ namespace stream {
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     /** @brief Return the bitrate controller for a live, encrypted, video-producing session. */
-    aurora::video_bitrate::control_t *live_bitrate(session_t &session);
+    aurora::video_bitrate::control_t *live_bitrate(session_t &session, bool requires_video);
 
     bool aurora_privacy_can_control(const session_t &session);
     bool aurora_privacy_owned(const session_t &session);

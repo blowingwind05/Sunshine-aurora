@@ -211,6 +211,7 @@ namespace audio {
     ~aurora_live_audio_t();
 
     std::atomic_bool available {false};  ///< An attached worker can currently change local playback.
+    std::atomic_bool initialized {false};  ///< Audio setup has confirmed the initial playback state and capabilities.
     std::atomic_bool muted {false};  ///< Last applied local playback state, including across a detach.
     std::atomic_bool requested_muted {false};  ///< Desired state written by the session controller.
     std::atomic_uint capture_gain {100};  ///< Capture level as a percentage of the source samples.

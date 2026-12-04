@@ -246,6 +246,10 @@ namespace audio {
   }
 
   void capture(safe::mail_t mail, config_t config, void *channel_data, std::shared_ptr<aurora_live_audio_t> live_audio) {
+    const auto publish_audio_state = [&] {
+      if (live_audio) live_audio->initialized.store(true, std::memory_order_release);
+    };
+    auto publish_on_early_return = util::fail_guard(publish_audio_state);
     auto shutdown_event = mail->event<bool>(mail::shutdown);
     if (shutdown_event->peek()) {
       return;
@@ -254,6 +258,7 @@ namespace audio {
       if (live_audio) {
         live_audio->reject(live_audio->requested_muted.load());
       }
+      publish_audio_state();
       shutdown_event->view();
       return;
     }
@@ -266,11 +271,12 @@ namespace audio {
       return;
     }
 
-    auto init_failure_fg = util::fail_guard([&shutdown_event]() {
+    auto init_failure_fg = util::fail_guard([&]() {
       BOOST_LOG(error) << "Unable to initialize audio capture. The stream will not have audio."sv;
 
       // Wait for shutdown to be signalled if we fail init.
       // This allows streaming to continue without audio.
+      publish_audio_state();
       shutdown_event->view();
     });
 
@@ -486,6 +492,7 @@ namespace audio {
 
     const bool service = aurora::host_service::active();
     const int samples_per_frame = frame_size * stream.channelCount;
+    bool initial_audio_state_published = false;
     while (!shutdown_event->peek()) {
       if (managed) {
         std::lock_guard lock {ref->capture_mutex};
@@ -499,6 +506,11 @@ namespace audio {
         if (requested != live_audio->muted.load() && (!exclusive || !open_live(requested, false))) {
           live_audio->reject(requested);
         }
+      }
+      if (!initial_audio_state_published) {
+        publish_audio_state();
+        publish_on_early_return.disable();
+        initial_audio_state_published = true;
       }
 
       const auto generation = aurora::host_service::desktop_generation();
