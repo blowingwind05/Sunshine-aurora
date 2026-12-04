@@ -7,6 +7,7 @@
 #include "aurora_session_display_capture.h"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -28,6 +29,7 @@ namespace aurora::session_display {
     operation action = operation::list;
     display_id id = 0;
     display_mode mode {};
+    unsigned create_request = 0;  ///< Optional retry identifier for an explicit create.
   };
 
   /** @brief Result observed by the caller. */
@@ -129,5 +131,6 @@ namespace aurora::session_display {
 
     std::vector<owned_display> owned;
     std::set<display_id> removed;
+    std::map<unsigned, display_id> create_requests;  ///< Successful creates, including retired leases.
   };
 }

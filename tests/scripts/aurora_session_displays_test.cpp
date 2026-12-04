@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string_view>
 
 namespace {
   using namespace aurora::session_display;
@@ -32,9 +34,8 @@ namespace {
     mutable bool visible = true;
     mutable bool close_succeeds = true;
     mutable bool is_available = true;
-    mutable bool mounted = false;
     mutable display_id next_id = 100;
-    mutable display_id live_id = 0;
+    mutable std::map<display_id, display_mode> mounted;
     mutable display_mode requested_mode;
     display_mode primary_mode {3024, 1964, 60};
     double primary_refresh = 59.94;
@@ -45,11 +46,11 @@ namespace {
     public:
       monitor(const fake_backend &driver, display_id id): driver {driver}, display {id} {}
       display_id id() const override { return display; }
-      bool ready() const override { return driver.mounted && driver.ready; }
+      bool ready() const override { return driver.mounted.contains(display) && driver.ready; }
       bool close() override {
         ++driver.closes;
         if (!driver.close_succeeds) return false;
-        driver.mounted = false;
+        driver.mounted.erase(display);
         return true;
       }
     private:
@@ -66,34 +67,99 @@ namespace {
         {20, "Secondary", false, true, false, 1920, 1200, 60},
         {99, "Unrelated lease", true, true, false, 1920, 1080, 60},
       };
-      if (mounted && visible) outputs.push_back({live_id, "Owned", true, ready, false,
-        requested_mode.width, requested_mode.height, static_cast<double>(requested_mode.fps)});
+      if (visible) {
+        for (const auto &[id, mode] : mounted) {
+          outputs.push_back({id, "Owned", true, ready, false, mode.width, mode.height, static_cast<double>(mode.fps)});
+        }
+      }
       return outputs;
     }
 
     std::unique_ptr<lease> create(display_mode mode, status &) const override {
       ++creations;
-      mounted = true;
-      live_id = next_id;
+      mounted.insert_or_assign(next_id, mode);
       requested_mode = mode;
       if (revoke_on_create) *revoke_on_create = false;
-      return std::make_unique<monitor>(*this, live_id);
+      return std::make_unique<monitor>(*this, next_id);
     }
   };
+
+  /** @brief Exercise request-scoped creation and mode-based retries from existing clients. */
+  void check_create_requests() {
+    fake_backend driver;
+    controller session;
+    session.capture.enable();
+    session.capture.set_inventory_source(10);
+    const auto run = [&](std::string_view query) {
+      const auto request = parse(query);
+      require(request.has_value(), "create request fixture must parse");
+      return session.apply(*request, driver, [] { return true; }, false, {1920, 1080, 60});
+    };
+    constexpr auto first_request = "operation=create&width=1920&height=1080&fps=60&request=41";
+    constexpr auto second_request = "request=42&operation=create&width=1920&height=1080&fps=60";
+    constexpr auto legacy_request = "operation=create&width=1920&height=1080&fps=60";
+    constexpr display_mode mode {1920, 1080, 60};
+
+    const auto first = run(first_request);
+    require(first.state == status::ok && first.affected == 100 && driver.creations == 1, "first request must create a display");
+    driver.next_id = 101;
+    const auto second = run(second_request);
+    require(second.state == status::ok && second.affected == 101 && driver.creations == 2,
+      "different requests in the same mode must create different displays");
+    require(driver.mounted.size() == 2 && driver.mounted.at(first.affected) == mode && driver.mounted.at(second.affected) == mode &&
+      std::ranges::find(second.displays, first.affected, &display::id) != second.displays.end() &&
+      std::ranges::find(second.displays, second.affected, &display::id) != second.displays.end(),
+      "both same-mode displays must remain independently visible in the inventory");
+
+    driver.next_id = 102;
+    const auto replay = run(first_request);
+    require(replay.state == status::ok && replay.affected == first.affected && driver.creations == 2,
+      "replaying a request after another create must return its original display");
+    const auto legacy_retry = run(legacy_request);
+    require(legacy_retry.state == status::ok && driver.mounted.contains(legacy_retry.affected) && driver.creations == 2,
+      "a legacy request must still reuse a matching lease by mode");
+
+    require(run("operation=remove&id=100").state == status::ok && driver.closes == 1 &&
+      !driver.mounted.contains(first.affected) && driver.mounted.contains(second.affected),
+      "removing one request's display must preserve the other display");
+    const auto retired = run(first_request);
+    require(retired.state == status::not_ready && retired.affected == first.affected && driver.creations == 2 && driver.mounted.size() == 1,
+      "replaying a retired request must neither recreate it nor reuse another request's display");
+
+    require(run("operation=remove&id=101").state == status::ok && driver.mounted.empty(), "remove the remaining explicit lease");
+    const auto retired_without_leases = run(second_request);
+    require(retired_without_leases.state == status::not_ready && retired_without_leases.affected == second.affected &&
+      driver.creations == 2 && driver.mounted.empty(), "a retired request must stay retired after all displays are removed");
+    const auto legacy_create = run(legacy_request);
+    require(legacy_create.state == status::ok && legacy_create.affected == 102 && driver.creations == 3,
+      "a legacy request must still create a display when no matching lease exists");
+    const auto legacy_replay = run(legacy_request);
+    require(legacy_replay.state == status::ok && legacy_replay.affected == legacy_create.affected && driver.creations == 3,
+      "repeated legacy creates must still deduplicate by mode");
+    require(session.cleanup() && driver.mounted.empty(), "clean up the create request fixture");
+  }
 }
 
 /** @brief Run the offline capture channel and lease regression. */
 int main() {
   using enum operation;
-  require(parse("operation=create") && parse("operation=create")->mode == display_mode {}, "create follows the active host mode");
+  const auto default_create = parse("operation=create");
+  require(default_create && default_create->mode == display_mode {} && default_create->create_request == 0,
+    "a legacy create follows the active host mode and has no request token");
   require(parse("operation=create&fps=60&height=1080&width=1920").has_value(), "unordered create");
   require(parse("operation=select&id=4294967295").has_value(), "full Quartz ID");
+  const auto max_request = parse("operation=create&request=4294967295");
+  require(max_request && max_request->create_request == 4294967295u && max_request->mode == display_mode {}, "full uint32 create request");
   for (auto invalid : {"", "operation=list&id=1", "operation=select&id=0", "operation=select&id=4294967296",
                        "operation=select&id=4&id=5", "operation=remove&operation=list&id=4",
                        "operation=create&width=1921&height=1080&fps=60", "operation=create&width=1920&height=1080",
-                       "operation=remove&id=%31", "operation=create&id=10", "operation=list&", "operation=select&id=+4", "operation=get"}) {
+                       "operation=remove&id=%31", "operation=create&id=10", "operation=list&", "operation=select&id=+4", "operation=get",
+                       "operation=create&request=0", "operation=create&request=-1", "operation=create&request=4294967296",
+                       "operation=create&request=41&request=42", "operation=list&request=41",
+                       "operation=select&id=100&request=41", "operation=remove&id=100&request=41"}) {
     require(!parse(invalid), invalid);
   }
+  check_create_requests();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};
@@ -189,16 +255,16 @@ int main() {
   require(run(create_1080).state == status::not_ready && driver.closes == 3, "reject Quartz ID reuse within one stream");
   driver.next_id = 101;
   driver.revoke_on_create = &paired;
-  require(run(create_1080).state == status::denied && driver.closes == 4 && !driver.mounted, "rollback created lease when authorization has expired");
+  require(run(create_1080).state == status::denied && driver.closes == 4 && driver.mounted.empty(), "rollback created lease when authorization has expired");
   paired = true;
   driver.revoke_on_create = nullptr;
   require(run(create_1080).state == status::ok, "fresh authorized create");
   require(run(command {select, 101}).state == status::pending, "shutdown with queued target");
   const auto queued = session.capture.take_pending();
   session.capture.close();
-  require(queued && !session.capture.presented(queued->generation, 2, enable_route) && !session.capture.take_pending() && driver.mounted,
+  require(queued && !session.capture.presented(queued->generation, 2, enable_route) && !session.capture.take_pending() && !driver.mounted.empty(),
     "close requests before joining while keeping the lease alive");
-  require(session.cleanup() && !driver.mounted, "release after capture and input teardown");
+  require(session.cleanup() && driver.mounted.empty(), "release after capture and input teardown");
 
   controller staging;
   fake_backend staging_driver;
@@ -268,7 +334,7 @@ int main() {
   windows_inventory.capture.set_inventory_source(0);
   require(windows(remove_virtual).state == status::not_ready, "Windows cannot remove a display while the source is uncertain");
   windows_inventory.capture.set_inventory_source(10);
-  require(windows(remove_virtual).state == status::ok && !windows_driver.mounted,
+  require(windows(remove_virtual).state == status::ok && windows_driver.mounted.empty(),
     "Windows can remove its staged display once the physical capture source is confirmed");
 
   controller windows_switch;
@@ -303,6 +369,6 @@ int main() {
   select_screen(10, virtual_screen.affected, 86);
   require(windows_control(command {remove, virtual_screen.affected}).state == status::ok, "return to the physical screen and release the virtual display");
 
-  std::puts("Aurora display command, capture acknowledgement and lease lifecycle passed");
+  std::puts("Aurora display command, create request replay, capture acknowledgement and lease lifecycle passed");
 }
 #endif

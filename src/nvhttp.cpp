@@ -2570,9 +2570,11 @@ namespace nvhttp {
         pair<SunshineHTTPS>(resp, req);
       });
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-      https_server.resource["^/aurora-session-displays$"]["POST"] = [&https_server](resp_https_t response, req_https_t request) {
+      const auto display_request = [&https_server](resp_https_t response, req_https_t request) {
         aurora_session_displays(https_server, response, request);
       };
+      https_server.resource["^/aurora-session-displays$"]["POST"] = display_request;
+      https_server.resource["^/aurora-session-displays-v2$"]["POST"] = display_request;
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       const auto appearance = [&https_server](resp_https_t response, req_https_t request) {

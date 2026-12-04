@@ -47,8 +47,8 @@ namespace aurora::session_display {
   std::optional<command> parse(std::string_view query) {
     if (query.empty() || query.size() > 128 || query.back() == '&') return {};
     std::optional<operation> action;
-    unsigned values[4] {};
-    constexpr std::string_view keys[] {"id", "width", "height", "fps"};
+    unsigned values[5] {};
+    constexpr std::string_view keys[] {"id", "width", "height", "fps", "request"};
     while (!query.empty()) {
       const auto separator = query.find('&');
       const auto field = query.substr(0, separator);
@@ -72,15 +72,15 @@ namespace aurora::session_display {
       }
     }
     if (!action) return {};
-    const auto [id, width, height, fps] = values;
+    const auto [id, width, height, fps, create_request] = values;
     const bool has_mode = width || height || fps;
     if (*action == operation::create) {
       if (id || (has_mode && (width > 7680 || height > 4320 || fps > 240 ||
           !legal_mode(static_cast<int>(width), static_cast<int>(height), static_cast<int>(fps))))) return {};
-    } else if (has_mode || (*action == operation::list ? id != 0 : id == 0)) {
+    } else if (create_request || has_mode || (*action == operation::list ? id != 0 : id == 0)) {
       return {};
     }
-    return command {*action, id, {width, height, fps}};
+    return command {*action, id, {width, height, fps}, create_request};
   }
 
   result controller::describe(status state, display_id affected, const backend &platform,
@@ -165,7 +165,16 @@ namespace aurora::session_display {
         if (topology.state != status::ok) return topology;
         const auto mode = request.mode.width ? std::optional {request.mode} : default_mode(topology, stream_mode.fps);
         if (!mode) return describe_now(status::mode_unavailable);
-        const auto same = std::ranges::find(owned, *mode, &owned_display::mode);
+        auto same = owned.end();
+        if (request.create_request) {
+          const auto repeat = create_requests.find(request.create_request);
+          if (repeat != create_requests.end()) {
+            same = std::ranges::find(owned, repeat->second, &owned_display::id);
+            if (same == owned.end()) return describe_now(status::not_ready, repeat->second);
+          }
+        } else {
+          same = std::ranges::find(owned, *mode, &owned_display::mode);
+        }
         if (same != owned.end()) {
           if (same->retiring) return describe_now(status::cleanup_unconfirmed, same->id);
           return same->native->ready() ? describe_created(same->id) : describe_now(status::not_ready, same->id);
@@ -185,6 +194,7 @@ namespace aurora::session_display {
           return describe_now(closed ? status::not_ready : status::cleanup_unconfirmed);
         }
         owned.push_back({id, *mode, std::shared_ptr<lease> {std::move(created)}});
+        if (request.create_request) create_requests.emplace(request.create_request, id);
         return describe_created(id);
       }
 
@@ -252,6 +262,7 @@ namespace aurora::session_display {
       if (!owner.native->close()) closed = false;
     }
     owned.clear();
+    create_requests.clear();
     return closed;
   }
 }
