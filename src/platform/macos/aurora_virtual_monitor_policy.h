@@ -139,7 +139,7 @@ namespace display_device::mac_virtual_monitor {
   /** @brief Maintain a small Host-wide cap, including owned IDs whose removal is pending. */
   class slots_t {
   public:
-    static constexpr std::size_t limit = 2;  ///< Maximum number of simultaneously retained slots.
+    static constexpr std::size_t limit = 5;  ///< Host-wide cap for reserved, published and retiring outputs.
 
     /** @brief Reserve a slot before calling the native constructor. */
     std::optional<std::size_t> reserve() {

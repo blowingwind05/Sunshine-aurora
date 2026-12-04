@@ -89,23 +89,38 @@ int main() {
   require(measured && measured->refresh_rate == 59.94, "complete Quartz mode takes precedence");
 
   slots_t slots;
-  const auto first = slots.reserve();
-  const auto second = slots.reserve();
-  require(first && second && *first != *second && !slots.reserve(), "Host-wide capacity includes pending creates");
-  require(!slots.published(*first), "pending output must not be enumerated");
-  slots.publish(*second, 43, {1920, 1080, 60});
-  require(slots.configured_mode(*second).width == 1920, "keep the configured mode with the owned ID");
-  slots.retire(*first, 42);
-  require(slots.contains(42) && slots.contains(43) && !slots.contains(44), "ordinary capture excludes live and retiring owned IDs");
-  slots.reap(after);
-  require(!slots.reserve() && slots.published(*second) == 43 && !slots.published(*first), "failed owner still online holds only its slot");
-  slots.reap(before);
-  require(!slots.contains(42) && slots.contains(43), "only the retired ID is reaped");
-  require(slots.reserve() == first && slots.published(*second) == 43, "exact released ID can free capacity");
-  slots.abandon(*first);
-  require(slots.reserve() == first, "failure before native allocation frees its slot");
-  slots.retire(*first, 0);
-  slots.reap(before);
+  auto full = before;
+  constexpr std::size_t capacity = 5;
+  constexpr display_id_t first_id = 42;
+  for (std::size_t index = 0; index < capacity; ++index) {
+    const auto slot = slots.reserve();
+    require(slot == index && !slots.published(*slot), "five distinct slots are available before native creation");
+    const auto placement = extension_origin(full, 1920);
+    require(placement.has_value(), "another virtual output fits to the right");
+    const auto id = first_id + static_cast<display_id_t>(index);
+    auto extended = full;
+    extended.displays[extended.count++] = {id, static_cast<double>(placement->x), static_cast<double>(placement->y),
+      1920, 1080, true, false, false, 0};
+    require(layout_preserved(full, extended, id), "extend without moving existing physical or virtual displays");
+    slots.publish(*slot, id, {1920, 1080, 60});
+    require(slots.published(*slot) == id && slots.configured_mode(*slot).width == 1920, "retain each output's ID and mode");
+    full = extended;
+  }
+  require(!slots.reserve(), "a sixth virtual output exceeds the Host-wide cap");
+  slots.retire(0, first_id);
+  require(slots.contains(first_id) && slots.contains(46) && !slots.contains(47), "capture excludes both live and retiring IDs");
+  slots.reap(full);
+  require(!slots.reserve() && slots.published(4) == 46 && !slots.published(0), "retired output still online holds its slot");
+
+  auto remaining = full;
+  remaining.displays[before.count] = remaining.displays[--remaining.count];
+  slots.reap(remaining);
+  require(!slots.contains(first_id) && slots.published(4) == 46, "reap only the confirmed removed output");
+  require(slots.reserve() == 0 && !slots.reserve(), "confirmed removal frees exactly one slot, including a pending replacement");
+  slots.abandon(0);
+  require(slots.reserve() == 0, "failure before native allocation frees its slot");
+  slots.retire(0, 0);
+  slots.reap(remaining);
   require(!slots.reserve(), "unknown native ID cannot yield an unverified reusable slot");
   std::puts("PASS: virtual monitor mode, extension, topology, activation and owned-slot rollback");
 }

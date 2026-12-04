@@ -13,7 +13,7 @@ namespace aurora::session_display {
   namespace {
     using namespace std::literals;
     using display_device::mac_virtual_monitor::legal_mode;
-    constexpr std::size_t max_leases = display_device::mac_virtual_monitor::slots_t::limit;
+    constexpr std::size_t max_leases = display_device::mac_virtual_monitor::slots_t::limit;  ///< Session cap shared with the Mac slot registry.
     // Keep exact removal retries safe if Quartz reuses a retired ID during this stream.
     constexpr std::size_t max_retired = 64;
 

@@ -138,6 +138,47 @@ namespace {
       "repeated legacy creates must still deduplicate by mode");
     require(session.cleanup() && driver.mounted.empty(), "clean up the create request fixture");
   }
+
+  /** @brief Exercise the session cap, idempotent replay and confirmed lease removal. */
+  void check_lease_capacity() {
+    fake_backend driver;
+    controller session;
+    session.capture.enable();
+    session.capture.set_inventory_source(10);
+    const auto run = [&](const command &request) {
+      return session.apply(request, driver, [] { return true; }, false, {1920, 1080, 60});
+    };
+    constexpr display_mode mode {1920, 1080, 60};
+    constexpr unsigned capacity = 5;
+    for (unsigned request = 1; request <= capacity; ++request) {
+      driver.next_id = 99 + request;
+      const auto created = run({operation::create, 0, mode, request});
+      require(created.state == status::ok && created.affected == driver.next_id &&
+              driver.mounted.size() == request, "five distinct same-mode requests must create five leases");
+    }
+    driver.next_id = 105;
+    constexpr command sixth {operation::create, 0, mode, capacity + 1};
+    const auto blocked = run(sixth);
+    require(blocked.state == status::capacity && !blocked.can_create && driver.creations == capacity,
+      "a sixth request must be rejected before native creation");
+    const auto replay = run({operation::create, 0, mode, 3});
+    require(replay.state == status::ok && replay.affected == 102 && driver.creations == capacity,
+      "replaying a previous request at capacity must return its original lease");
+
+    driver.close_succeeds = false;
+    require(run({operation::remove, 102}).state == status::cleanup_unconfirmed && run(sixth).state == status::capacity,
+      "unconfirmed removal keeps the session at capacity");
+    driver.close_succeeds = true;
+    const auto removed = run({operation::remove, 102});
+    require(removed.state == status::ok && removed.can_create && driver.mounted.size() == capacity - 1,
+      "confirmed removal releases exactly one lease");
+    const auto replacement = run(sixth);
+    require(replacement.state == status::ok && replacement.affected == 105 && driver.mounted.size() == capacity,
+      "the previously rejected request may create after confirmed removal");
+    require(run(sixth).affected == replacement.affected && driver.creations == capacity + 1,
+      "repeating the replacement request must remain idempotent");
+    require(session.cleanup() && driver.mounted.empty(), "clean up the capacity fixture");
+  }
 }
 
 /** @brief Run the offline capture channel and lease regression. */
@@ -160,6 +201,7 @@ int main() {
     require(!parse(invalid), invalid);
   }
   check_create_requests();
+  check_lease_capacity();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};
