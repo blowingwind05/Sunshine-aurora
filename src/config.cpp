@@ -21,6 +21,7 @@
 
 // local includes
 #include "config.h"
+#include "aurora_host_service.h"
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
@@ -1766,7 +1767,11 @@ namespace config {
     path_f(vars, "credentials_file", config::sunshine.credentials_file);
 
     string_f(vars, "external_ip", nvhttp.external_ip);
-    list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
+    if (aurora::host_service::active()) {
+      vars.erase("global_prep_cmd");
+    } else {
+      list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
+    }
 
     string_f(vars, "audio_sink", audio.sink);
     string_f(vars, "virtual_sink", audio.virtual_sink);
@@ -1813,7 +1818,7 @@ namespace config {
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__
     // TODO: Android can possibly support this
-    if (!fs::exists(stream.file_apps.c_str())) {
+    if (!aurora::host_service::active() && !fs::exists(stream.file_apps.c_str())) {
       fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
       fs::permissions(
         stream.file_apps,

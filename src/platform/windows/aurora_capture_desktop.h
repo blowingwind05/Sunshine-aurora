@@ -13,6 +13,8 @@
 
 #include <Windows.h>
 
+#include "src/aurora_host_service.h"
+
 namespace platf::capture_desktop {
   /** @brief Preserve a Win32 failure as an HRESULT. */
   inline HRESULT last_desktop_error() {
@@ -60,14 +62,27 @@ namespace platf::capture_desktop {
   /**
    * @brief Open the input desktop using the host's existing credentials.
    * @param operation Operation to run on that desktop once it is accessible.
-   * @return A failure if access is denied, without attempting capture on the old desktop.
+   * @return The operation result, or an error if the input desktop is unavailable or denied.
+   * Service mode checks the bound desktop and the runtime policy before and after the operation.
    */
   template<class Operation>
   HRESULT on_input_desktop(Operation operation) {
+    if (!aurora::host_service::desktop_allowed()) return E_ACCESSDENIED;
     const auto input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     if (!input) return last_desktop_error();
     const auto close = [](HDESK desktop) { CloseDesktop(desktop); };
     auto desktop = std::unique_ptr<std::remove_pointer_t<HDESK>, decltype(close)> {input, close};
-    return on_desktop(desktop.get(), std::move(operation));
+    if (!aurora::host_service::active()) return on_desktop(desktop.get(), std::move(operation));
+
+    return on_desktop(desktop.get(), [&] {
+      BOOL receives_input = FALSE;
+      if (!GetUserObjectInformationW(desktop.get(), UOI_IO, &receives_input, sizeof(receives_input), nullptr) ||
+          !receives_input || !aurora::host_service::desktop_allowed()) {
+        return E_ACCESSDENIED;
+      }
+      const auto status = operation();
+      return GetUserObjectInformationW(desktop.get(), UOI_IO, &receives_input, sizeof(receives_input), nullptr) &&
+             receives_input && aurora::host_service::desktop_allowed() ? status : E_ACCESSDENIED;
+    });
   }
 }  // namespace platf::capture_desktop

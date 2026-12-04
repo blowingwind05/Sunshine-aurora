@@ -551,6 +551,7 @@ namespace video {
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     bool ordinary_display_source = false;  ///< The capture path excludes staged Aurora monitors.
 #endif
+    std::uint64_t service_generation = 0;  ///< Desktop admission of the encoder's captured image.
     bool after_ref_frame_invalidation = false;  ///< Whether the frame follows reference-frame invalidation.
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
   };

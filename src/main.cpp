@@ -35,6 +35,7 @@
 
 // local includes
 #include "confighttp.h"
+#include "aurora_host_service.h"
 #include "display_device.h"
 #include "entry_handler.h"
 #include "globals.h"
@@ -285,6 +286,25 @@ int main(int argc, char *argv[]) {
 #ifdef AURORA_SUNSHINE_HOST
   config::sunshine.flags.reset(config::flag::UPNP);
 #endif
+  const bool host_service = aurora::host_service::active();
+  if (host_service) {
+    // The protected service profile only provides native desktop streaming.
+    config::sunshine.flags.reset(config::flag::FRESH_STATE);
+    config::sunshine.system_tray = false;
+    config::video.capture = "ddx";
+    config::video.dd.configuration_option = config::video_t::dd_t::config_option_e::disabled;
+    config::input.controller = false;
+    config::input.native_pen_touch = false;
+    config::input.key_repeat_delay = 0ms;
+  }
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  if (host_service) {
+    if (!config::aurora_display_id.empty()) config::video.output_name.clear();
+    config::aurora_display_id.clear();
+    config::aurora_privacy_screensaver = false;
+    config::aurora_display_exclusive = false;
+  }
+#endif
 
   auto log_deinit_guard = logging::init(config::sunshine.min_log_level, config::sunshine.log_file);
   if (!log_deinit_guard) {
@@ -304,6 +324,10 @@ int main(int argc, char *argv[]) {
   config::modified_config_settings.clear();
 
   if (!config::sunshine.cmd.name.empty()) {
+    if (host_service) {
+      BOOST_LOG(error) << "Sunshine commands are disabled in Aurora service mode"sv;
+      return 1;
+    }
     auto fn = cmd_to_func.find(config::sunshine.cmd.name);
     if (fn == std::end(cmd_to_func)) {
       BOOST_LOG(fatal) << "Unknown command: "sv << config::sunshine.cmd.name;
@@ -320,22 +344,29 @@ int main(int argc, char *argv[]) {
   }
 
 #ifdef AURORA_SUNSHINE_HOST
-  // Keep the local management account separate from the shared pairing state.
-  const auto &credentials_file = config::sunshine.credentials_file;
-  const auto &state_file = config::nvhttp.file_state;
-  std::error_code credentials_error;
-  if (std::filesystem::path {credentials_file}.lexically_normal() ==
-        std::filesystem::path {state_file}.lexically_normal() ||
-      std::filesystem::equivalent(credentials_file, state_file, credentials_error)) {
-    BOOST_LOG(fatal) << "Aurora requires a separate administration credentials file"sv;
-    return 1;
+  if (host_service) {
+    if (!http::initialize_service_admin(bootstrap.password())) {
+      BOOST_LOG(fatal) << "Missing Aurora service management token"sv;
+      return 1;
+    }
+  } else {
+    // Keep the local management account separate from the shared pairing state.
+    const auto &credentials_file = config::sunshine.credentials_file;
+    const auto &state_file = config::nvhttp.file_state;
+    std::error_code credentials_error;
+    if (std::filesystem::path {credentials_file}.lexically_normal() ==
+          std::filesystem::path {state_file}.lexically_normal() ||
+        std::filesystem::equivalent(credentials_file, state_file, credentials_error)) {
+      BOOST_LOG(fatal) << "Aurora requires a separate administration credentials file"sv;
+      return 1;
+    }
+    const auto saved = http::save_user_creds(credentials_file, "aurora-local", bootstrap.password());
+    if (saved) {
+      BOOST_LOG(fatal) << "Could not provision Aurora's private administration account"sv;
+      return 1;
+    }
   }
-  const auto saved = http::save_user_creds(credentials_file, "aurora-local", bootstrap.password());
   bootstrap.clearPassword();
-  if (saved) {
-    BOOST_LOG(fatal) << "Could not provision Aurora's private administration account"sv;
-    return 1;
-  }
 #endif
 
 #ifdef _WIN32
@@ -488,6 +519,10 @@ int main(int argc, char *argv[]) {
 #endif
 
   proc::refresh(config::stream.file_apps);
+  if (host_service && proc::proc.get_apps().empty()) {
+    BOOST_LOG(error) << "Aurora service mode requires a command-free Desktop entry in apps.json"sv;
+    return 1;
+  }
 
   // If any of the following fail, we log an error and continue event though sunshine will not function correctly.
   // This allows access to the UI to fix configuration problems or view the logs.
@@ -527,9 +562,12 @@ int main(int argc, char *argv[]) {
   }
 
   std::unique_ptr<platf::deinit_t> mDNS;
-  auto sync_mDNS = std::async(std::launch::async, [&mDNS]() {
-    mDNS = platf::publish::start();
-  });
+  std::future<void> sync_mDNS;
+  if (!host_service) {
+    sync_mDNS = std::async(std::launch::async, [&mDNS]() {
+      mDNS = platf::publish::start();
+    });
+  }
 
 #ifndef AURORA_SUNSHINE_HOST
   std::unique_ptr<platf::deinit_t> upnp_unmap;

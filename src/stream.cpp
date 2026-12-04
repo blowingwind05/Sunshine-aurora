@@ -30,6 +30,7 @@ extern "C" {
   #include "aurora_session_safety.h"
 #endif
 #include "config.h"
+#include "aurora_host_service.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -539,6 +540,8 @@ namespace stream {
     std::jthread audioThread;  ///< Audio thread.
     std::jthread videoThread;  ///< Video thread.
 
+    std::atomic<std::uint64_t> service_video_generation = 0;  ///< Current desktop with a sent real IDR.
+    std::optional<std::chrono::steady_clock::time_point> service_pause_started;  ///< Recovery deadline tracked by the control worker.
     std::chrono::steady_clock::time_point pingTimeout;  ///< Deadline for receiving the next client ping.
 
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;  ///< Shared broadcast context retained while the session is active.
@@ -576,6 +579,8 @@ namespace stream {
       util::buffer_t<char> shards;  ///< Backing storage for audio data and parity shards.
       util::buffer_t<uint8_t *> shards_p;  ///< Pointer table passed to the audio Reed-Solomon encoder.
 
+      std::uint64_t fec_service_generation = 0;  ///< Generation shared by every sent shard in a service FEC group.
+      unsigned int fec_service_shards = 0;  ///< Number of sent shards in the current service FEC group.
       audio_fec_packet_t fec_packet;  ///< Reusable packet header for audio forward-error-correction shards.
       std::unique_ptr<platf::deinit_t> qos;  ///< Lifetime guard for audio-socket QoS configuration.
     } audio;  ///< Audio capture configuration for the stream..
@@ -783,6 +788,8 @@ namespace stream {
    * @param reinjected `true` if this message is being reprocessed after decryption.
    */
   void control_server_t::call(std::uint16_t type, session_t *session, const std::string_view &payload, bool reinjected) {
+    if (aurora::host_service::active() &&
+        session->state.load(std::memory_order_acquire) != session::state_e::RUNNING) return;
     // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
     if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
@@ -1355,10 +1362,15 @@ namespace stream {
 
       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
       if (type == packetTypes[IDX_INPUT_DATA]) {
+        std::uint64_t generation = 0;
+        if (aurora::host_service::active()) {
+          generation = aurora::host_service::desktop_generation();
+          if (!aurora::host_service::same_desktop(generation, session->service_video_generation.load(std::memory_order_acquire))) return;
+        }
         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
         input::passthrough(session->input, std::move(plaintext), session->display_switch_opt_in &&
-          session->reliable_mouse_packet && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2));
+          session->reliable_mouse_packet && (session->config.encryptionFlagsEnabled & SS_ENC_CONTROL_V2), generation);
 #else
         input::passthrough(session->input, std::move(plaintext));
 #endif
@@ -1391,6 +1403,15 @@ namespace stream {
           }
 
           auto session = *pos;
+
+          if (aurora::host_service::active() && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
+            const auto generation = aurora::host_service::desktop_generation();
+            const bool ready = aurora::host_service::same_desktop(generation, session->service_video_generation.load(std::memory_order_acquire));
+            if (aurora::host_service::recovery_expired(session->service_pause_started, ready, now)) {
+              BOOST_LOG(warning) << "Aurora service desktop recovery timed out"sv;
+              session::stop(*session);
+            }
+          }
 
           if (now > session->pingTimeout) {
             auto address = session->control.peer ? platf::from_sockaddr((sockaddr *) &session->control.peer->address.address) : session->control.expected_peer_address;
@@ -1582,6 +1603,18 @@ namespace stream {
   }
 
   /**
+   * @brief Recheck desktop authorization before sending media from a service worker.
+   * @param session Session owning the queued media.
+   * @param generation Desktop generation stamped at capture time.
+   * @return Whether the data belongs to the current authorized desktop.
+   */
+  bool service_media_allowed(session_t &session, std::uint64_t generation) {
+    if (!aurora::host_service::active()) return true;
+    return session.state.load(std::memory_order_acquire) == session::state_e::RUNNING &&
+           aurora::host_service::same_desktop(generation, aurora::host_service::desktop_generation());
+  }
+
+  /**
    * @brief Run the broadcast video sender thread.
    *
    * @param sock Socket used to read or write the protocol message.
@@ -1619,6 +1652,14 @@ namespace stream {
       frame_network_latency_logger.first_point_now();
 
       auto session = (session_t *) packet->channel_data;
+      const auto generation = packet->service_generation;
+      if (!service_media_allowed(*session, generation)) continue;
+      const bool service = aurora::host_service::active();
+      const bool opening_service_video = service && generation != session->service_video_generation.load(std::memory_order_acquire);
+      if (opening_service_video && (!packet->is_idr() || packet->data_size() == 0)) {
+        session->video.idr_events->raise(true);
+        continue;
+      }
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       const bool real_display_idr = packet->is_idr() && packet->real_display_sample && packet->data_size() != 0;
       auto &display_capture = session->display_control.capture;
@@ -1749,7 +1790,9 @@ namespace stream {
         size_t ratecontrol_group_packets_sent = 0;
 
         auto blockIndex = 0;
+        bool service_frame_aborted = false;
         std::for_each(fec_blocks_begin, fec_blocks_end, [&](std::string_view &current_payload) {
+          if (service_frame_aborted) return;
           auto packets = (current_payload.size() + (blocksize - 1)) / blocksize;
 
           for (int x = 0; x < packets; ++x) {
@@ -1860,12 +1903,23 @@ namespace stream {
               batch_info.block_offset = next_shard_to_send;
               batch_info.block_count = current_batch_size;
 
+              if (!service_media_allowed(*session, generation)) {
+                // Earlier batches may already have used this block's RTP sequence numbers.
+                lowseq += shards.size();
+                service_frame_aborted = true;
+                return;
+              }
               frame_send_batch_latency_logger.first_point_now();
               // Use a batched send if it's supported on this platform
               if (!platf::send_batch(batch_info)) {
                 // Batched send is not available, so send each packet individually
                 BOOST_LOG(verbose) << "Falling back to unbatched send"sv;
                 for (auto y = 0; y < current_batch_size; y++) {
+                  if (!service_media_allowed(*session, generation)) {
+                    lowseq += shards.size();
+                    service_frame_aborted = true;
+                    return;
+                  }
                   auto send_info = platf::send_info_t {
                     shards.prefix(next_shard_to_send + y),
                     shards.prefixsize,
@@ -1910,6 +1964,16 @@ namespace stream {
         });
 
         session->video.lowseq = lowseq;
+        if (service_frame_aborted || !service_media_allowed(*session, generation)) continue;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if (opening_service_video) {
+          if (!display_frame_sent) {
+            session->video.idr_events->raise(true);
+            continue;
+          }
+          session->service_video_generation.store(generation, std::memory_order_release);
+        }
+#endif
 #ifdef AURORA_SUNSHINE_HOST
         if (session->safety && !session->safety->streaming.load(std::memory_order_relaxed)) {
           session->safety->streaming.store(true, std::memory_order_release);
@@ -1984,8 +2048,11 @@ namespace stream {
         break;
       }
 
-      TUPLE_2D_REF(channel_data, packet_data, *packet);
+      auto &[channel_data, packet_data, generation] = *packet;
       auto session = (session_t *) channel_data;
+      const bool service = aurora::host_service::active();
+      if (!service_media_allowed(*session, generation) ||
+          (service && generation != session->service_video_generation.load(std::memory_order_acquire))) continue;
 
       auto sequenceNumber = session->audio.sequenceNumber;
       auto timestamp = session->audio.timestamp;
@@ -2020,7 +2087,15 @@ namespace stream {
           session->audio.peer.port(),
           session->localAddress,
         };
-        platf::send(send_info);
+        if (!service_media_allowed(*session, generation)) continue;
+        const bool sent = platf::send(send_info);
+        if (service) {
+          if (session->audio.fec_service_generation != generation || sequenceNumber % RTPA_DATA_SHARDS == 0) {
+            session->audio.fec_service_generation = generation;
+            session->audio.fec_service_shards = 0;
+          }
+          if (sent) ++session->audio.fec_service_shards;
+        }
 
         auto &fec_packet = session->audio.fec_packet;
         // initialize the FEC header at the beginning of the FEC block
@@ -2030,10 +2105,12 @@ namespace stream {
         }
 
         // generate parity shards at the end of the FEC block
-        if ((sequenceNumber + 1) % RTPA_DATA_SHARDS == 0) {
+        if ((sequenceNumber + 1) % RTPA_DATA_SHARDS == 0 &&
+            (!service || session->audio.fec_service_shards == RTPA_DATA_SHARDS)) {
           reed_solomon_encode(rs.get(), shards_p.begin(), RTPA_TOTAL_SHARDS, bytes);
 
           for (auto x = 0; x < RTPA_FEC_SHARDS; ++x) {
+            if (!service_media_allowed(*session, generation)) break;
             fec_packet.rtp.sequenceNumber = util::endian::big<std::uint16_t>(sequenceNumber + x + 1);
             fec_packet.fecHeader.fecShardIndex = x;
 
@@ -2720,12 +2797,6 @@ namespace stream {
       session.control.expected_peer_address = addr_string;
       BOOST_LOG(debug) << "Expecting incoming session connections from "sv << addr_string;
 
-      // Insert this session into the session list
-      {
-        auto lg = session.broadcast_ref->control_server._sessions.lock();
-        session.broadcast_ref->control_server._sessions->push_back(&session);
-      }
-
       auto addr = boost::asio::ip::make_address(addr_string);
       session.video.peer.address(addr);
       session.video.peer.port(0);
@@ -2734,6 +2805,12 @@ namespace stream {
       session.audio.peer.port(0);
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
+      // Publish the session after its endpoints and control deadline are initialized.
+      {
+        auto lg = session.broadcast_ref->control_server._sessions.lock();
+        session.broadcast_ref->control_server._sessions->push_back(&session);
+      }
 
 #ifdef AURORA_SUNSHINE_HOST
       session.safety = safety_sessions.attach(session.client_cert, session.safety_id,

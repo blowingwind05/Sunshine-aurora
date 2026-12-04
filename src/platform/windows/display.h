@@ -585,6 +585,7 @@ namespace platf::dxgi {
   class duplication_t {
   public:
     dup_t dup;  ///< Desktop Duplication capture session.
+    std::uint64_t service_generation = 0;  ///< Desktop generation to which service DDA was bound.
     bool has_frame {};  ///< Whether a frame is currently held by the duplication object.
     std::chrono::steady_clock::time_point last_protected_content_warning_time {};  ///< Last protected content warning time.
 

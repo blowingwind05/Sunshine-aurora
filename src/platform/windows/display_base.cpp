@@ -40,6 +40,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 #include "display.h"
 #include "misc.h"
 #include "src/config.h"
+#include "src/aurora_host_service.h"
 #ifdef AURORA_SUNSHINE_HOST
   #include "src/aurora_capture_geometry.h"
   #include "src/platform/windows/aurora_capture_desktop.h"
@@ -98,6 +99,10 @@ namespace platf::dxgi {
    */
   int duplication_t::init(display_base_t *display, const ::video::config_t &config) {
     HRESULT status;
+
+    const bool service = aurora::host_service::active();
+    service_generation = aurora::host_service::desktop_generation();
+    if (service && !service_generation) return -1;
 
     // Capture format will be determined from the first call to AcquireNextFrame()
     display->capture_format = DXGI_FORMAT_UNKNOWN;
@@ -160,6 +165,10 @@ namespace platf::dxgi {
       }
     }
 
+    if (service && !aurora::host_service::same_desktop(service_generation, aurora::host_service::desktop_generation())) {
+      return -1;
+    }
+
     DXGI_OUTDUPL_DESC dup_desc;
     dup->GetDesc(&dup_desc);
 
@@ -186,7 +195,21 @@ namespace platf::dxgi {
       return capture_status;
     }
 
+    const bool service = aurora::host_service::active();
+    if (service && !aurora::host_service::same_desktop(service_generation, aurora::host_service::desktop_generation())) {
+      return capture_e::reinit;
+    }
+
     auto status = dup->AcquireNextFrame(timeout.count(), &frame_info, res_p);
+    if (service && !aurora::host_service::same_desktop(service_generation, aurora::host_service::desktop_generation())) {
+      if (status == S_OK) {
+        has_frame = true;
+        (*res_p)->Release();
+        *res_p = nullptr;
+        release_frame();
+      }
+      return capture_e::reinit;
+    }
 
     switch (status) {
       case S_OK:
@@ -1053,7 +1076,7 @@ namespace platf {
    */
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    const bool wgc_only = display_device::aurora_wgc_capture_selected();
+    const bool wgc_only = !aurora::host_service::active() && display_device::aurora_wgc_capture_selected();
 #else
     const bool wgc_only = false;
 #endif
@@ -1061,7 +1084,7 @@ namespace platf {
       BOOST_LOG(warning) << "The negotiated Aurora cursor mode requires Windows Graphics Capture";
       return nullptr;
     }
-    if (!wgc_only && (config::video.capture == "ddx" || config::video.capture.empty())) {
+    if (!wgc_only && (aurora::host_service::active() || config::video.capture == "ddx" || config::video.capture.empty())) {
       if (hwdevice_type == mem_type_e::dxgi) {
         auto disp = std::make_shared<dxgi::display_ddup_vram_t>();
 
@@ -1077,7 +1100,7 @@ namespace platf {
       }
     }
 
-    if (config::video.capture == "wgc" || config::video.capture.empty()) {
+    if (!aurora::host_service::active() && (config::video.capture == "wgc" || config::video.capture.empty())) {
       if (hwdevice_type == mem_type_e::dxgi) {
         auto disp = std::make_shared<dxgi::display_wgc_vram_t>();
 

@@ -29,6 +29,7 @@ extern "C" {
 // local includes
 #include "cbs.h"
 #include "config.h"
+#include "aurora_host_service.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -1722,12 +1723,35 @@ namespace video {
     // get the most up-to-date list available monitors
     std::vector<std::string> display_names;
     int display_p = -1;
-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
-    auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+    const auto device_type = encoder.platform_formats->dev_type;
+    const bool service = aurora::host_service::active();
+    std::shared_ptr<platf::display_t> disp;
+    const auto open_service_capture = [&] {
+      while (capture_ctx_queue->running()) {
+        while (auto pending = capture_ctx_queue->pop(0ms)) {
+          capture_ctxs.emplace_back(std::move(*pending));
+        }
+        std::erase_if(capture_ctxs, [](const auto &ctx) { return !ctx.images->running(); });
+        if (capture_ctxs.empty()) return;
+        if (aurora::host_service::desktop_generation() && refresh_displays(device_type, display_names, display_p)) {
+          disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
+          if (disp) return;
+        }
+        std::this_thread::sleep_for(200ms);
+      }
+    };
+
+    if (service) {
+      reinit_event.raise(true);
+      open_service_capture();
+    } else if (refresh_displays(device_type, display_names, display_p)) {
+      disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
+    }
     if (!disp) {
       return;
     }
     display_wp = disp;
+    if (service) reinit_event.reset();
 
     constexpr auto capture_buffer_size = 12;
     std::list<std::shared_ptr<platf::img_t>> imgs(capture_buffer_size);
@@ -1882,9 +1906,13 @@ namespace video {
         artificial_reinit = false;
       }
 
+      // In service mode the control thread bounds recovery even if Winlogon
+      // temporarily offers no usable DDA output or a driver reports a hard error.
+      if (service && status == platf::capture_e::error) status = platf::capture_e::reinit;
       switch (status) {
         case platf::capture_e::reinit:
           {
+            if (service) aurora::host_service::desktop_access.invalidate_capture();
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -1913,6 +1941,15 @@ namespace video {
               });
 
               std::this_thread::sleep_for(20ms);
+            }
+
+            if (service) {
+              disp.reset();
+              open_service_capture();
+              if (!disp) return;
+              display_wp = disp;
+              reinit_event.reset();
+              continue;
             }
 
             while (capture_ctx_queue->running()) {
@@ -1971,7 +2008,7 @@ namespace video {
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
    * @return 0 when packets are queued; nonzero when encoding or packetization fails.
    */
-  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_avcodec(int64_t frame_nr, avcodec_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::uint64_t service_generation) {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
@@ -2045,6 +2082,7 @@ namespace video {
       packet->ordinary_display_source = session.display_source.allows_inventory();
 #endif
 
+      packet->service_generation = service_generation;
       packet->replacements = &session.replacements;
       packet->channel_data = channel_data;
       packets->raise(std::move(packet));
@@ -2063,7 +2101,7 @@ namespace video {
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
    * @return 0 when packets are queued; nonzero when NVENC encoding fails.
    */
-  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode_nvenc(int64_t frame_nr, nvenc_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::uint64_t service_generation) {
     auto encoded_frame = session.encode_frame(frame_nr);
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "NvENC returned empty packet";
@@ -2081,6 +2119,7 @@ namespace video {
     packet->real_display_sample = session.display_source.is_real_sample(encoded_frame.frame_index);
 #endif
     packet->channel_data = channel_data;
+    packet->service_generation = service_generation;
     packet->after_ref_frame_invalidation = encoded_frame.after_ref_frame_invalidation;
     packet->frame_timestamp = frame_timestamp;
     packets->raise(std::move(packet));
@@ -2098,11 +2137,11 @@ namespace video {
    * @param frame_timestamp Frame timestamp.
    * @return 0 when the frame is encoded and queued; nonzero on encoder failure.
    */
-  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
+  int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, void *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp, std::uint64_t service_generation = 0) {
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
-      return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp);
+      return encode_avcodec(frame_nr, *avcodec_session, packets, channel_data, frame_timestamp, service_generation);
     } else if (auto nvenc_session = dynamic_cast<nvenc_encode_session_t *>(&session)) {
-      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp);
+      return encode_nvenc(frame_nr, *nvenc_session, packets, channel_data, frame_timestamp, service_generation);
     }
 
     return -1;
@@ -2633,6 +2672,8 @@ namespace video {
     });
 #endif
 
+    const bool service = aurora::host_service::active();
+    std::uint64_t service_generation = 0;
     while (true) {
       bool requested_idr_frame = false;
 
@@ -2656,6 +2697,14 @@ namespace video {
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
+          if (service) {
+            if (!aurora::host_service::same_desktop(img->service_generation, aurora::host_service::desktop_generation()) ||
+                (service_generation && service_generation != img->service_generation)) {
+              break;
+            }
+            if (!service_generation) session->request_idr_frame();
+            service_generation = img->service_generation;
+          }
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2688,7 +2737,7 @@ namespace video {
       // Ensure that this check occurs as close as possible to the encode call to prevent packets
       // in flight after encoder teardown.
       if (shutdown_event->peek() || !images->running() ||
-          (reinit_event.peek() && (frame_nr > 1 || holds_capture_display(config)))) {
+          (reinit_event.peek() && (service || frame_nr > 1 || holds_capture_display(config)))) {
         break;
       }
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
@@ -2702,7 +2751,12 @@ namespace video {
         bitrate->apply([live_encoder](int target) { return live_encoder->reconfigure_bitrate(target); });
       }
 #endif
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+      if (service) {
+        // Never encode the placeholder or carry a previous desktop's pixels into a new generation.
+        if (!service_generation) continue;
+        if (!aurora::host_service::same_desktop(service_generation, aurora::host_service::desktop_generation())) break;
+      }
+      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, service_generation)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
@@ -3165,18 +3219,24 @@ namespace video {
       std::shared_ptr<platf::display_t> display;
       {
         auto lg = ref->display_wp.lock();
-        if (ref->display_wp->expired()) {
-          continue;
-        }
-
         display = ref->display_wp->lock();
+      }
+      if (!display) {
+        std::this_thread::sleep_for(20ms);
+        continue;
       }
 
       auto &encoder = *chosen_encoder;
 
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
-        return;
+        if (!aurora::host_service::active()) return;
+
+        // A desktop change can invalidate the encoder's display before the
+        // capture worker detects DXGI access loss.
+        aurora::host_service::desktop_access.invalidate_capture();
+        std::this_thread::sleep_for(20ms);
+        continue;
       }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
@@ -3784,10 +3844,15 @@ namespace video {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     // Resolve automatic capture at startup, before launch waits for this probe.
     // Keep the selected WGC backend pinned for the lifetime of a live session.
-    const bool try_wgc = get_encoder_capabilities().status == encoder_probe_status::probing &&
+    const bool service = aurora::host_service::active();
+    const auto status = get_encoder_capabilities().status;
+    // Retain the validated encoder for service streams during desktop changes.
+    if (service && status == encoder_probe_status::ready) return 0;
+
+    const bool try_wgc = !service && status == encoder_probe_status::probing &&
                          config::video.capture.empty() && display_device::aurora_screensaver_supported();
     if (try_wgc) display_device::aurora_try_wgc_for_auto_capture(true);
-    auto result = probe_encoders_impl();
+    auto result = service && !aurora::host_service::desktop_generation() ? -1 : probe_encoders_impl();
     if (try_wgc && result != 0) {
       display_device::aurora_try_wgc_for_auto_capture(false);
       BOOST_LOG(info) << "Aurora WGC probe failed; returning to automatic capture without live privacy";

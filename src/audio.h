@@ -102,7 +102,12 @@ namespace audio {
   /**
    * @brief Encoded audio packet paired with platform channel metadata.
    */
-  using packet_t = std::pair<void *, buffer_t>;
+  /** @brief Encoded audio and the desktop admission under which its PCM was sampled. */
+  struct packet_t {
+    void *channel_data;  ///< Owning stream.
+    buffer_t data;  ///< Encoded Opus packet.
+    std::uint64_t service_generation;  ///< Service desktop generation, or zero outside service mode.
+  };
   /**
    * @brief Shared mailbox reference to the global audio context.
    */

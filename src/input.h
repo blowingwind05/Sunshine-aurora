@@ -80,7 +80,12 @@ namespace input {
    * @param input_data Raw NV input message.
    * @param reliable_mouse True only for authenticated reliable mouse-channel delivery.
    */
-  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, bool reliable_mouse = false);
+  void passthrough(
+    std::shared_ptr<input_t> &input,
+    std::vector<std::uint8_t> &&input_data,
+    bool reliable_mouse = false,
+    std::uint64_t service_generation = 0
+  );
 
   /**
    * @brief Initialize global input resources and platform backends.

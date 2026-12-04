@@ -19,6 +19,13 @@ namespace http {
    * @return 0 when HTTP state initializes successfully; nonzero on failure.
    */
   int init();
+
+  /**
+   * @brief Initialize the in-memory Basic authentication verifier for a service worker.
+   * @param token Per-worker management token provisioned by the first-party runtime.
+   * @return Whether the runtime supplied a token.
+   */
+  bool initialize_service_admin(const std::string &token);
   /**
    * @brief Generate HTTPS credential files from the provided key and certificate paths.
    *

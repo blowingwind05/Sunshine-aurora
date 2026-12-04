@@ -1752,6 +1752,7 @@ namespace platf::dxgi {
 
     if (img_out) {
       img_out->frame_timestamp = frame_timestamp;
+      img_out->service_generation = dup.service_generation;
     }
 
     return capture_e::ok;

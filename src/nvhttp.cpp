@@ -33,6 +33,7 @@
 
 // local includes
 #include "aurora_client_cursor.h"
+#include "aurora_host_service.h"
 #include "config.h"
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   #include "aurora_capture_geometry.h"
@@ -678,7 +679,7 @@ namespace nvhttp {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     const auto [display_switch, display_end] = args.equal_range("auroraDisplaySwitch");
-    launch_session->aurora_display_switch = identity && !identity->first.empty() &&
+    launch_session->aurora_display_switch = !aurora::host_service::active() && identity && !identity->first.empty() &&
       display_switch != display_end && std::next(display_switch) == display_end && display_switch->second == "1"sv;
 #endif
 
@@ -726,7 +727,7 @@ namespace nvhttp {
     launch_session->client_cert = identity ? identity->first : last_verified_client_cert;
     launch_session->client_name = identity ? identity->second : last_verified_client_name;
 #ifdef AURORA_SUNSHINE_HOST
-    if (identity && launch_session->rtsp_cipher) {
+    if (!aurora::host_service::active() && identity && launch_session->rtsp_cipher) {
       auto id = get_arg(args, "auroraSafetySession", "");
       if (aurora::session_safety::valid_id(id)) {
         launch_session->aurora_safety_id = std::move(id);
@@ -1135,6 +1136,7 @@ namespace nvhttp {
 
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+    if (aurora::host_service::active()) return;
 
     for (auto &[name, val] : request->header) {
       BOOST_LOG(debug) << name << " -- " << val;
@@ -1461,10 +1463,10 @@ namespace nvhttp {
     tree.put("root.AuroraEncoderStatus", status);
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    tree.put("root.AuroraPower", 1);
+    if (!aurora::host_service::active()) tree.put("root.AuroraPower", 1);
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
-    tree.put("root.AuroraSessionPrivacy", 1);
+    if (!aurora::host_service::active()) tree.put("root.AuroraSessionPrivacy", 1);
 #endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
     tree.put("root.AuroraSessionPrivacyDisplayOff", 0);
@@ -1512,7 +1514,7 @@ namespace nvhttp {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       // An active stream can select another capture display.
-      if (pair_status && rtsp_stream::session_count() == 0) {
+      if (!aurora::host_service::active() && pair_status && rtsp_stream::session_count() == 0) {
         if (const auto size = platf::aurora_capture_size()) {
           tree.put("root.AuroraDisplayWidth", size->first);
           tree.put("root.AuroraDisplayHeight", size->second);
@@ -1630,7 +1632,8 @@ namespace nvhttp {
    */
   bool queue_stream_launch(pt::ptree &tree, const char *success_field, const args_t &args, const paired_identity_t *identity, const std::shared_ptr<rtsp_stream::launch_session_t> &session) {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    if (aurora::client_cursor::requested(args, identity && !identity->first.empty())) {
+    // Service mode uses DDA with the host cursor, even when macOS offers its local cursor.
+    if (!aurora::host_service::active() && aurora::client_cursor::requested(args, identity && !identity->first.empty())) {
       session->aurora_client_cursor = platf::aurora_can_exclude_client_cursor(display_device::map_output_name(config::video.output_name));
     }
 #else
@@ -1649,6 +1652,53 @@ namespace nvhttp {
         break;
     }
     return true;
+  }
+
+  /**
+   * @brief Validate authorization and the GameStream AES key before service capture setup.
+   * @param tree Response updated when a service request is rejected.
+   * @param success_field GameStream success field for launch or resume.
+   * @param args HTTPS query parameters for the stream ticket.
+   * @param identity Current verified TLS client identity.
+   * @return Whether the native launch or resume may proceed.
+   */
+  bool service_launch_allowed(pt::ptree &tree, const char *success_field, const args_t &args, const paired_identity_t *identity) {
+    if (!aurora::host_service::active()) return true;
+
+    const auto [key, end] = args.equal_range("rikey");
+    if (!identity || identity->first.empty() || key == end || std::next(key) != end ||
+        key->second.size() != 32 || key->second.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos ||
+        util::from_view(get_arg(args, "corever", "0")) < 1) {
+      tree.put(success_field, 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "A paired client and encrypted GameStream are required");
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * @brief Require a validated encoder before advertising a service launch ticket.
+   * @param tree Response updated if no encoder can be validated yet.
+   * @param success_field GameStream success field for launch or resume.
+   * @return True when the service has real, probed codec capabilities.
+   */
+  bool prepare_service_encoder(pt::ptree &tree, const char *success_field) {
+    if (video::get_encoder_capabilities().status == video::encoder_probe_status::ready) return true;
+
+    // A worker can start between Default and Winlogon. Allow the first probe
+    // to retry when the desktop returns, without negotiating invented capabilities.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    do {
+      if (aurora::host_service::desktop_generation() && video::probe_encoders() == 0) return true;
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(100ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    tree.put(success_field, 0);
+    tree.put("root.<xmlattr>.status_code", 503);
+    tree.put("root.<xmlattr>.status_message", "Aurora service video capture or encoder is not ready");
+    return false;
   }
 
   /**
@@ -1693,7 +1743,19 @@ namespace nvhttp {
       return;
     }
 
-    auto appid = util::from_view(get_arg(args, "appid"));
+    if (!service_launch_allowed(tree, "root.gamesession", args, identity)) return;
+
+    const auto requested_app = get_arg(args, "appid");
+    if (aurora::host_service::active()) {
+      const auto &apps = proc::proc.get_apps();
+      if (apps.size() != 1 || requested_app != apps.front().id) {
+        tree.put("root.gamesession", 0);
+        tree.put("root.<xmlattr>.status_code", 404);
+        tree.put("root.<xmlattr>.status_message", "Only the Desktop app is available in Aurora service mode");
+        return;
+      }
+    }
+    auto appid = util::from_view(requested_app);
 
     auto current_appid = proc::proc.running();
     if (current_appid > 0) {
@@ -1714,7 +1776,9 @@ namespace nvhttp {
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, identity);
 
-    if (rtsp_stream::session_count() == 0) {
+    if (aurora::host_service::active()) {
+      if (!prepare_service_encoder(tree, "root.gamesession")) return;
+    } else if (rtsp_stream::session_count() == 0) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       if (!aurora_check_display(tree, true)) return;
 #endif
@@ -1837,6 +1901,8 @@ namespace nvhttp {
       return;
     }
 
+    if (!service_launch_allowed(tree, "root.resume", args, identity)) return;
+
     video::wait_for_initial_encoder_probe();
 
     if (rtsp_stream::cursor_launch_pending()) {
@@ -1853,7 +1919,9 @@ namespace nvhttp {
     }
     const auto launch_session = make_launch_session(host_audio, args, identity);
 
-    if (no_active_sessions) {
+    if (aurora::host_service::active()) {
+      if (!prepare_service_encoder(tree, "root.resume")) return;
+    } else if (no_active_sessions) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       if (!aurora_check_display(tree, true)) return;
       revert_privacy_configuration = !config::aurora_display_id.empty();
@@ -2494,59 +2562,62 @@ namespace nvhttp {
 #endif
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = authorized(serverinfo<SunshineHTTPS>);
-    https_server.resource["^/pair$"]["GET"] = authorized([](auto resp, auto req) {
-      pair<SunshineHTTPS>(resp, req);
-    });
     https_server.resource["^/applist$"]["GET"] = authorized(applist);
     https_server.resource["^/appasset$"]["GET"] = authorized(appasset);
+    const bool host_service = aurora::host_service::active();
+    if (!host_service) {
+      https_server.resource["^/pair$"]["GET"] = authorized([](auto resp, auto req) {
+        pair<SunshineHTTPS>(resp, req);
+      });
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    https_server.resource["^/aurora-session-displays$"]["POST"] = [&https_server](resp_https_t response, req_https_t request) {
-      aurora_session_displays(https_server, response, request);
-    };
+      https_server.resource["^/aurora-session-displays$"]["POST"] = [&https_server](resp_https_t response, req_https_t request) {
+        aurora_session_displays(https_server, response, request);
+      };
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    const auto appearance = [&https_server](resp_https_t response, req_https_t request) {
-      aurora_privacy_appearance(https_server, response, request);
-    };
-    https_server.resource["^/aurora-privacy-appearance$"]["GET"] = appearance;
-    https_server.resource["^/aurora-privacy-appearance$"]["POST"] = appearance;
-    // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
-    https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
+      const auto appearance = [&https_server](resp_https_t response, req_https_t request) {
+        aurora_privacy_appearance(https_server, response, request);
+      };
+      https_server.resource["^/aurora-privacy-appearance$"]["GET"] = appearance;
+      https_server.resource["^/aurora-privacy-appearance$"]["POST"] = appearance;
+      // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
+      https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
-    https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-      aurora_session_privacy(https_server, resp, req);
-    };
-    https_server.resource["^/aurora-session-privacy$"]["GET"] = [](resp_https_t resp, req_https_t) {
-      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
-    };
+      https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+        aurora_session_privacy(https_server, resp, req);
+      };
+      https_server.resource["^/aurora-session-privacy$"]["GET"] = [](resp_https_t resp, req_https_t) {
+        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+      };
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-      aurora_video_bitrate(https_server, resp, req);
-    };
-    https_server.resource["^/aurora-video-bitrate-v2$"]["GET"] = [](resp_https_t resp, req_https_t req) {
-      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "unavailable", {{"Allow", "POST"}});
-    };
+      https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+        aurora_video_bitrate(https_server, resp, req);
+      };
+      https_server.resource["^/aurora-video-bitrate-v2$"]["GET"] = [](resp_https_t resp, req_https_t req) {
+        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "unavailable", {{"Allow", "POST"}});
+      };
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    https_server.resource["^/aurora-power$"]["POST"] = authorized(aurora_power);
-    https_server.resource["^/aurora-power$"]["GET"] = [](resp_https_t resp, req_https_t) {
-      BOOST_LOG(warning) << "Aurora power request rejected: POST required";
-      aurora_text_response(resp, power_status::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
-    };
+      https_server.resource["^/aurora-power$"]["POST"] = authorized(aurora_power);
+      https_server.resource["^/aurora-power$"]["GET"] = [](resp_https_t resp, req_https_t) {
+        BOOST_LOG(warning) << "Aurora power request rejected: POST required";
+        aurora_text_response(resp, power_status::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+      };
 #endif
 #ifdef AURORA_SUNSHINE_HOST
-    https_server.resource["^/aurora-wallpaper$"]["GET"] = authorized(aurora_wallpaper);
+      https_server.resource["^/aurora-wallpaper$"]["GET"] = authorized(aurora_wallpaper);
 #endif
 #ifdef AURORA_SUNSHINE_HOST
-    https_server.resource["^/aurora-session-safety$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-      aurora_session_safety(https_server, resp, req);
-    };
-    https_server.resource["^/aurora-session-safety$"]["GET"] = [](resp_https_t resp, req_https_t) {
-      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
-    };
+      https_server.resource["^/aurora-session-safety$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+        aurora_session_safety(https_server, resp, req);
+      };
+      https_server.resource["^/aurora-session-safety$"]["GET"] = [](resp_https_t resp, req_https_t) {
+        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+      };
 #endif
+    }
     https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
 #ifdef AURORA_SUNSHINE_HOST
       const auto identity = aurora_verified_peer(https_server, *req);
@@ -2579,9 +2650,11 @@ namespace nvhttp {
 
     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
     http_server.resource["^/serverinfo$"]["GET"] = serverinfo<SimpleWeb::HTTP>;
-    http_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
-      pair<SimpleWeb::HTTP>(resp, req);
-    };
+    if (!host_service) {
+      http_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
+        pair<SimpleWeb::HTTP>(resp, req);
+      };
+    }
 
     http_server.config.reuse_address = true;
     http_server.config.address = net::get_bind_address(address_family);
@@ -2591,6 +2664,17 @@ namespace nvhttp {
       try {
         std::string name = "nvhttp::" + std::to_string(http_server->config.port);
         platf::set_thread_name(name);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if constexpr (std::is_same_v<decltype(http_server), https_server_t *>) {
+          if (host_service) {
+            // Simple-Web-Server posts this only after listen() and accept().
+            http_server->start([&](unsigned short) {
+              if (!shutdown_event->peek()) auroraHostServiceReady();
+            });
+            return;
+          }
+        }
+#endif
         http_server->start();
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling http_server->stop() from a different thread
@@ -2598,7 +2682,7 @@ namespace nvhttp {
           return;
         }
 
-        BOOST_LOG(fatal) << "Couldn't start http server on ports ["sv << port_https << ", "sv << port_https << "]: "sv << err.what();
+        BOOST_LOG(fatal) << "Couldn't start GameStream listener on port ["sv << http_server->config.port << "]: "sv << err.what();
         shutdown_event->raise(true);
         return;
       }

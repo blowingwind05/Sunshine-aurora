@@ -11,6 +11,7 @@
 // local includes
 #include "audio.h"
 #include "config.h"
+#include "aurora_host_service.h"
 #include "globals.h"
 #include "logging.h"
 #include "platform/common.h"
@@ -29,7 +30,12 @@ namespace audio {
   /**
    * @brief Shared queue carrying captured PCM sample buffers to the encoder thread.
    */
-  using sample_queue_t = std::shared_ptr<safe::queue_t<std::vector<float>>>;
+  /** @brief One captured PCM block and its service desktop generation. */
+  struct audio_sample_t {
+    std::vector<float> samples;  ///< Interleaved PCM.
+    std::uint64_t service_generation;  ///< Desktop admission when the block was sampled.
+  };
+  using sample_queue_t = std::shared_ptr<safe::queue_t<audio_sample_t>>;
 
   static int start_audio_control(audio_ctx_t &ctx);
   static void stop_audio_control(audio_ctx_t &);
@@ -138,10 +144,20 @@ namespace audio {
                     << stream.bitrate / 1000 << " kbps (total), LOWDELAY"sv;
 
     auto frame_size = config.packetDuration * stream.sampleRate / 1000;
+    const bool service = aurora::host_service::active();
+    std::uint64_t last_generation = 0;
     while (auto sample = samples->pop()) {
+      const auto generation = sample->service_generation;
+      if (service) {
+        if (!aurora::host_service::same_desktop(generation, aurora::host_service::desktop_generation())) continue;
+        if (last_generation != generation) {
+          opus_multistream_encoder_ctl(opus.get(), OPUS_RESET_STATE);
+          last_generation = generation;
+        }
+      }
       buffer_t packet {1400};
 
-      int bytes = opus_multistream_encode_float(opus.get(), sample->data(), frame_size, std::begin(packet), (opus_int32) packet.size());
+      int bytes = opus_multistream_encode_float(opus.get(), sample->samples.data(), frame_size, std::begin(packet), (opus_int32) packet.size());
       if (bytes < 0) {
         BOOST_LOG(error) << "Couldn't encode audio: "sv << opus_strerror(bytes);
         packets->stop();
@@ -150,7 +166,7 @@ namespace audio {
       }
 
       packet.fake_resize(bytes);
-      packets->raise(channel_data, std::move(packet));
+      packets->raise(packet_t {channel_data, std::move(packet), generation});
     }
   }
 
@@ -468,6 +484,7 @@ namespace audio {
       shutdown_event->view();
     });
 
+    const bool service = aurora::host_service::active();
     const int samples_per_frame = frame_size * stream.channelCount;
     while (!shutdown_event->peek()) {
       if (managed) {
@@ -484,9 +501,11 @@ namespace audio {
         }
       }
 
+      const auto generation = aurora::host_service::desktop_generation();
       std::vector<float> sample_buffer(samples_per_frame);
       switch (mic->sample(sample_buffer)) {
         case platf::capture_e::ok:
+          if (service && !aurora::host_service::same_desktop(generation, aurora::host_service::desktop_generation())) break;
           if (attached) {
             const auto gain = live_audio->capture_gain.load(std::memory_order_relaxed);
             if (gain != 100) {
@@ -494,7 +513,7 @@ namespace audio {
               for (auto &sample : sample_buffer) sample *= factor;
             }
           }
-          samples->raise(std::move(sample_buffer));
+          samples->raise(audio_sample_t {std::move(sample_buffer), generation});
           break;
         case platf::capture_e::timeout:
           break;

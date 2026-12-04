@@ -20,6 +20,7 @@
 
 // local includes
 #include "config.h"
+#include "aurora_host_service.h"
 #include "crypto.h"
 #include "file_handler.h"
 #include "httpcommon.h"
@@ -53,8 +54,29 @@ namespace http {
    * @brief Load persisted HTTP credentials and initialize shared request state.
    */
   int init() {
-    bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
     origin_web_ui_allowed = net::from_enum_string(config::nvhttp.origin_web_ui_allowed);
+    if (aurora::host_service::active()) {
+      origin_web_ui_allowed = net::net_e::PC;
+      const auto state = fs::symlink_status(config::nvhttp.file_state);
+      if (state.type() != fs::file_type::not_found && !fs::is_regular_file(state)) {
+        BOOST_LOG(error) << "Invalid Aurora service pairing state file"sv;
+        return -1;
+      }
+
+      const auto key = fs::symlink_status(config::nvhttp.pkey);
+      const auto cert = fs::symlink_status(config::nvhttp.cert);
+      if (key.type() == fs::file_type::not_found && cert.type() == fs::file_type::not_found) {
+        // The runtime has already validated the fixed, protected credentials directory.
+        return create_creds(config::nvhttp.pkey, config::nvhttp.cert);
+      }
+      if (!fs::is_regular_file(key) || !fs::is_regular_file(cert)) {
+        BOOST_LOG(error) << "Aurora service requires both TLS identity files or neither file"sv;
+        return -1;
+      }
+      return 0;
+    }
+
+    bool clean_slate = config::sunshine.flags[config::flag::FRESH_STATE];
 
     if (clean_slate) {
       unique_id = uuid_util::uuid_t::generate().string();
@@ -72,6 +94,15 @@ namespace http {
       return -1;
     }
     return 0;
+  }
+
+  bool initialize_service_admin(const std::string &token) {
+    if (token.empty()) return false;
+
+    config::sunshine.username = "aurora-local";
+    config::sunshine.salt = crypto::rand_alphabet(16);
+    config::sunshine.password = util::hex(crypto::hash(token + config::sunshine.salt)).to_string();
+    return true;
   }
 
   /**

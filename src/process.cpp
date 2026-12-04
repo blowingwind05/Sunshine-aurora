@@ -23,6 +23,7 @@
 
 // local includes
 #include "config.h"
+#include "aurora_host_service.h"
 #include "crypto.h"
 #include "display_device.h"
 #include "input.h"
@@ -671,9 +672,28 @@ namespace proc {
       pt::read_json(file_name, tree);
 
       auto &apps_node = tree.get_child("apps"s);
-      auto &env_vars = tree.get_child("env"s);
-
       auto this_env = boost::this_process::environment();
+      if (aurora::host_service::active()) {
+        // Construct a fresh context from the one supported entry. Service apps
+        // never inherit environment, work directories, artwork paths or hooks.
+        for (auto &[key, app] : apps_node) {
+          if (!key.empty() || app.get("name", ""s) != "Desktop" ||
+              !app.get("cmd", ""s).empty() || app.get_child_optional("detached") ||
+              app.get_child_optional("prep-cmd") || app.get("elevated", false)) {
+            continue;
+          }
+          proc::ctx_t desktop {};
+          desktop.name = "Desktop";
+          desktop.image_path = "desktop.png";
+          desktop.id = std::get<0>(calculate_app_id(desktop.name, desktop.image_path, 0));
+          std::vector<proc::ctx_t> service_apps;
+          service_apps.push_back(std::move(desktop));
+          return proc::proc_t {std::move(this_env), std::move(service_apps)};
+        }
+        return std::nullopt;
+      }
+
+      auto &env_vars = tree.get_child("env"s);
 
       for (auto &[name, val] : env_vars) {
         this_env[name] = parse_env_val(this_env, val.get_value<std::string>());

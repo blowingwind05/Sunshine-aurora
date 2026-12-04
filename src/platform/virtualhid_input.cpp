@@ -20,6 +20,7 @@
 
 // local includes
 #include "src/config.h"
+#include "src/aurora_host_service.h"
 #include "src/logging.h"
 #include "virtualhid_input.h"
 
@@ -466,6 +467,7 @@ namespace platf::virtualhid {
     lvh::CreateKeyboardOptions options;
     options.profile = lvh::profiles::keyboard();
     options.stable_id = "sunshine-keyboard";
+    if (aurora::host_service::active()) options.auto_repeat_interval_ms = 0;
     auto created = runtime->create_keyboard(options);
     if (created) {
       keyboard = std::move(created.keyboard);
@@ -493,7 +495,7 @@ namespace platf::virtualhid {
 
   client_context_t::client_context_t(input_context_t &input):
       global {&input} {
-    if (!global->runtime) {
+    if (!global->runtime || aurora::host_service::active()) {
       return;
     }
 
@@ -794,13 +796,13 @@ namespace platf::virtualhid {
   }
 
   void move_mouse(input_context_t &context, int delta_x, int delta_y) {
-    if (context.mouse) {
+    if (context.mouse && aurora::host_service::desktop_allowed()) {
       log_failure("submit libvirtualhid mouse movement"sv, context.mouse->move_relative(delta_x, delta_y));
     }
   }
 
   void abs_mouse(input_context_t &context, const touch_port_t &touch_port, float x, float y) {
-    if (context.mouse) {
+    if (context.mouse && aurora::host_service::desktop_allowed()) {
       log_failure(
         "submit libvirtualhid absolute mouse movement"sv,
         context.mouse->move_absolute(
@@ -814,7 +816,7 @@ namespace platf::virtualhid {
   }
 
   void button_mouse(input_context_t &context, int button, bool release) {
-    if (context.mouse) {
+    if (context.mouse && aurora::host_service::desktop_allowed()) {
       const auto converted = mouse_button(button);
       if (!converted) {
         return;
@@ -825,25 +827,25 @@ namespace platf::virtualhid {
   }
 
   void scroll(input_context_t &context, int high_res_distance) {
-    if (context.mouse) {
+    if (context.mouse && aurora::host_service::desktop_allowed()) {
       log_failure("submit libvirtualhid vertical scroll"sv, context.mouse->vertical_scroll(high_res_distance));
     }
   }
 
   void hscroll(input_context_t &context, int high_res_distance) {
-    if (context.mouse) {
+    if (context.mouse && aurora::host_service::desktop_allowed()) {
       log_failure("submit libvirtualhid horizontal scroll"sv, context.mouse->horizontal_scroll(high_res_distance));
     }
   }
 
   void keyboard_update(input_context_t &context, std::uint16_t modcode, bool release, std::uint8_t flags) {
-    if (context.keyboard) {
+    if (context.keyboard && aurora::host_service::desktop_allowed()) {
       log_failure("submit libvirtualhid keyboard input"sv, context.keyboard->submit(keyboard_event(modcode, release, flags)));
     }
   }
 
   void unicode(input_context_t &context, const char *utf8, int size) {
-    if (context.keyboard && utf8 && size > 0) {
+    if (context.keyboard && utf8 && size > 0 && aurora::host_service::desktop_allowed()) {
       log_failure("submit libvirtualhid text input"sv, context.keyboard->type_text({.text = std::string {utf8, static_cast<std::size_t>(size)}}));
     }
   }

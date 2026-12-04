@@ -37,6 +37,7 @@
 
 // local includes
 #include "config.h"
+#include "aurora_host_service.h"
 #include "confighttp.h"
 #include "crypto.h"
 #include "display_device.h"
@@ -516,6 +517,7 @@ namespace confighttp {
   void print_req(const req_https_t &request) {
     BOOST_LOG(debug) << "METHOD :: "sv << request->method;
     BOOST_LOG(debug) << "DESTINATION :: "sv << request->path;
+    if (aurora::host_service::active()) return;
 
     for (auto &[name, val] : request->header) {
 #ifdef AURORA_SUNSHINE_HOST
@@ -621,6 +623,7 @@ namespace confighttp {
     }
 
     const auto &rawAuth = auth->second;
+    if (aurora::host_service::active() && !rawAuth.starts_with("Basic "sv)) return false;
     auto authData = SimpleWeb::Crypto::Base64::decode(rawAuth.substr("Basic "sv.length()));
 
     const auto index = static_cast<int>(authData.find(':'));
@@ -1429,10 +1432,13 @@ namespace confighttp {
     output_tree["platform"] = SUNSHINE_PLATFORM;
     output_tree["version"] = PROJECT_VERSION;
 
-    auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
-
-    for (auto &[name, value] : vars) {
-      output_tree[name] = std::move(value);
+    // The service uses this route as an authenticated readiness check. Only
+    // return public process metadata and keep the protected profile off the wire.
+    if (!aurora::host_service::active()) {
+      auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
+      for (auto &[name, value] : vars) {
+        output_tree[name] = std::move(value);
+      }
     }
 
     send_response(response, output_tree);
@@ -2465,65 +2471,69 @@ namespace confighttp {
     server.default_resource["PUT"] = bad_request_handler;
     server.default_resource["GET"] = not_found_handler;
 
-#ifndef AURORA_SUNSHINE_HOST
-    // web pages
-    server.resource["^/$"]["GET"] = page_handler("index.html");
-    server.resource["^/apps/?$"]["GET"] = page_handler("apps.html");
-    server.resource["^/clients/?$"]["GET"] = page_handler("clients.html");
-    server.resource["^/config/?$"]["GET"] = page_handler("config.html");
-    server.resource["^/featured/?$"]["GET"] = page_handler("featured.html");
-    server.resource["^/logout/?$"]["GET"] = page_handler("logout.html", false);
-    server.resource["^/password/?$"]["GET"] = page_handler("password.html");
-    server.resource["^/pin/?$"]["GET"] = page_handler("pin.html");
-    server.resource["^/troubleshooting/?$"]["GET"] = page_handler("troubleshooting.html");
-    server.resource["^/welcome/?$"]["GET"] = page_handler("welcome.html", false, true);
-#endif
-
-    // rest api
-    server.resource["^/api/browse$"]["GET"] = browseDirectory;
-    server.resource["^/api/apps$"]["GET"] = getApps;
-    server.resource["^/api/apps$"]["POST"] = saveApp;
-    server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
-    server.resource["^/api/apps/close$"]["POST"] = closeApp;
-    server.resource["^/api/clients/list$"]["GET"] = getClients;
-    server.resource["^/api/clients/unpair$"]["POST"] = unpair;
-    server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
-    server.resource["^/api/clients/update$"]["POST"] = updateClient;
+    // Service workers use only readiness and Tailnet proof lifecycle routes.
     server.resource["^/api/config$"]["GET"] = getConfig;
-    server.resource["^/api/config$"]["POST"] = saveConfig;
 #ifdef AURORA_SUNSHINE_HOST
     server.resource["^/api/aurora/client-grant$"]["POST"] = grantAuroraClient;
     server.resource["^/api/aurora/client-grant/expire$"]["POST"] = expireAuroraClientGrants;
 #endif
+
+    if (!aurora::host_service::active()) {
+#ifndef AURORA_SUNSHINE_HOST
+      // web pages
+      server.resource["^/$"]["GET"] = page_handler("index.html");
+      server.resource["^/apps/?$"]["GET"] = page_handler("apps.html");
+      server.resource["^/clients/?$"]["GET"] = page_handler("clients.html");
+      server.resource["^/config/?$"]["GET"] = page_handler("config.html");
+      server.resource["^/featured/?$"]["GET"] = page_handler("featured.html");
+      server.resource["^/logout/?$"]["GET"] = page_handler("logout.html", false);
+      server.resource["^/password/?$"]["GET"] = page_handler("password.html");
+      server.resource["^/pin/?$"]["GET"] = page_handler("pin.html");
+      server.resource["^/troubleshooting/?$"]["GET"] = page_handler("troubleshooting.html");
+      server.resource["^/welcome/?$"]["GET"] = page_handler("welcome.html", false, true);
+#endif
+
+      // rest api
+      server.resource["^/api/browse$"]["GET"] = browseDirectory;
+      server.resource["^/api/apps$"]["GET"] = getApps;
+      server.resource["^/api/apps$"]["POST"] = saveApp;
+      server.resource["^/api/apps/([0-9]+)$"]["DELETE"] = deleteApp;
+      server.resource["^/api/apps/close$"]["POST"] = closeApp;
+      server.resource["^/api/clients/list$"]["GET"] = getClients;
+      server.resource["^/api/clients/unpair$"]["POST"] = unpair;
+      server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
+      server.resource["^/api/clients/update$"]["POST"] = updateClient;
+      server.resource["^/api/config$"]["POST"] = saveConfig;
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-    server.resource["^/api/aurora/privacy$"]["GET"] = getAuroraPrivacy;
+      server.resource["^/api/aurora/privacy$"]["GET"] = getAuroraPrivacy;
 #endif
-    server.resource["^/api/configLocale$"]["GET"] = getLocale;
-    server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
-    server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
-    server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
+      server.resource["^/api/configLocale$"]["GET"] = getLocale;
+      server.resource["^/api/covers/([0-9]+)$"]["GET"] = getCover;
+      server.resource["^/api/covers/upload$"]["POST"] = uploadCover;
+      server.resource["^/api/csrf-token$"]["GET"] = getCSRFToken;
 #ifdef AURORA_SUNSHINE_HOST
-    server.resource["^/api/password$"]["POST"] = not_found_handler;
+      server.resource["^/api/password$"]["POST"] = not_found_handler;
 #else
-    server.resource["^/api/password$"]["POST"] = savePassword;
+      server.resource["^/api/password$"]["POST"] = savePassword;
 #endif
-    server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
-    server.resource["^/api/pin$"]["GET"] = getPendingPairings;
-    server.resource["^/api/pin$"]["POST"] = savePin;
-    server.resource["^/api/logs$"]["GET"] = getLogs;
-    server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
-    server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
-    server.resource["^/api/restart$"]["POST"] = restart;
-    server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
-    server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
-    server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
+      server.resource["^/api/pin$"]["DELETE"] = cancelPairing;
+      server.resource["^/api/pin$"]["GET"] = getPendingPairings;
+      server.resource["^/api/pin$"]["POST"] = savePin;
+      server.resource["^/api/logs$"]["GET"] = getLogs;
+      server.resource["^/api/reset-display-device-persistence$"]["POST"] = resetDisplayDevicePersistence;
+      server.resource["^/api/reset-portal-token$"]["POST"] = resetPortalToken;
+      server.resource["^/api/restart$"]["POST"] = restart;
+      server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
+      server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
+      server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
 
 #ifndef AURORA_SUNSHINE_HOST
-    // static/dynamic resources
-    server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
-    server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
-    server.resource["^/assets\\/.+$"]["GET"] = getAsset;
+      // static/dynamic resources
+      server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;
+      server.resource["^/images/logo-sunshine-45.png$"]["GET"] = getSunshineLogoImage;
+      server.resource["^/assets\\/.+$"]["GET"] = getAsset;
 #endif
+    }
 
     server.config.reuse_address = true;
 #ifdef AURORA_SUNSHINE_HOST
@@ -2540,7 +2550,8 @@ namespace confighttp {
       try {
         platf::set_thread_name("confighttp::tcp");
         server->start([&display_addr](const unsigned short port) {
-          BOOST_LOG(info) << "Configuration UI available at [https://"sv << display_addr << ":" << port << "]";
+          const std::string_view name = aurora::host_service::active() ? "Aurora local management"sv : "Configuration UI"sv;
+          BOOST_LOG(info) << name << " available at [https://"sv << display_addr << ":" << port << "]";
         });
       } catch (boost::system::system_error &err) {
         // It's possible the exception gets thrown after calling server->stop() from a different thread

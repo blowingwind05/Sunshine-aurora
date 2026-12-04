@@ -25,6 +25,7 @@ extern "C" {
 // local includes
 #include "aurora_video_bitrate.h"
 #include "config.h"
+#include "aurora_host_service.h"
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -1609,6 +1610,13 @@ namespace rtsp_stream {
     }
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (aurora::host_service::active()) {
+      if (!session.rtsp_cipher || config.controlProtocolType != 13 ||
+          !nvhttp::aurora_session_display_client_authorized(session.client_cert)) {
+        respond(sock, session, &option, 403, "Forbidden", req->sequenceNumber, {});
+        return;
+      }
+    }
     if (config::aurora_privacy_screensaver &&
         (!nvhttp::aurora_screensaver_client_authorized(session.client_cert) || !display_device::aurora_screensaver_acquire())) {
       BOOST_LOG(warning) << "Aurora could not activate the privacy screen for the streaming session";

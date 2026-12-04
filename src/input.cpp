@@ -30,6 +30,7 @@ extern "C" {
 
 // local includes
 #include "config.h"
+#include "aurora_host_service.h"
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
@@ -105,6 +106,7 @@ namespace input {
   struct queued_input_packet {
     std::vector<std::uint8_t> bytes;
     bool reliable_mouse;
+    std::uint64_t service_generation;  ///< Desktop admission when the control packet was decrypted.
   };
 
   using ordered_input_work = std::function<void(const std::shared_ptr<input_t> &)>;  ///< Control work in the same FIFO as packets.
@@ -366,6 +368,7 @@ namespace input {
     display_pointer_gate pointer_gate;  ///< Per-stream display barrier and pointer state.
     display_barrier_validator_t display_validator;  ///< Validator for the current pending generation.
     std::bitset<BUTTON_X2 + 1> legacy_buttons;  ///< Buttons actually pressed on the legacy pointer route by this stream.
+    std::uint64_t service_generation = 0;  ///< Desktop generation of the last executed service input.
     std::uint64_t legacy_release_epoch = 0;  ///< Invalidate delayed legacy releases when the route closes.
 
     thread_pool_util::ThreadPool::task_id_t mouse_left_button_timeout;  ///< Mouse left button timeout.
@@ -1041,7 +1044,7 @@ namespace input {
      * input->mouse_left_button_timeout can only be nullptr
      * when the last mouse coordinates were absolute
      */
-    if (button == BUTTON_LEFT && release && !input->mouse_left_button_timeout) {
+    if (button == BUTTON_LEFT && release && !input->mouse_left_button_timeout && !aurora::host_service::active()) {
       const auto release_epoch = input->legacy_release_epoch;
       auto f = [=]() {
         if (input->legacy_release_epoch != release_epoch || !input->pointer_gate.legacy() ||
@@ -1272,8 +1275,8 @@ namespace input {
    * @param synthetic_modifiers Synthetic modifiers.
    */
   void repeat_key(uint16_t key_code, uint8_t flags, uint8_t synthetic_modifiers) {
-    // If key no longer pressed, stop repeating
-    if (!key_press[make_kpid(key_code, flags)]) {
+    // If the desktop is unavailable or the key is up, stop repeating.
+    if (!aurora::host_service::desktop_allowed() || !key_press[make_kpid(key_code, flags)]) {
       key_press_repeat_id = nullptr;
       return;
     }
@@ -1325,7 +1328,7 @@ namespace input {
       if (!release) {
         // A new key has been pressed down, we need to check for key combo's
         // If a key-combo has been pressed down, don't pass it through
-        if (input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(keyCode) > 0) {
+        if (!aurora::host_service::active() && input->shortcutFlags == input_t::SHORTCUT && apply_shortcut(keyCode) > 0) {
           return;
         }
 
@@ -2223,6 +2226,11 @@ namespace input {
     }
   }
 
+  /** @brief Balance held buttons after a service desktop transition without discarding the new viewport. */
+  void release_display_pointer(input_t &input, bool exact, bool discard_viewport = true);
+  /** @brief Release held keys before processing input for a newly admitted desktop. */
+  void reset_keyboard_keys();
+
   /** @brief Process the next FIFO entry, keeping adjacent packet batching inside one generation. */
   void process_next_input(std::shared_ptr<input_t> input) {
     input_queue_entry entry;
@@ -2239,7 +2247,7 @@ namespace input {
         auto it = input->input_queue.begin();
         while (it != input->input_queue.end()) {
           const auto later = std::get_if<queued_input_packet>(&*it);
-          if (!later || packet->reliable_mouse != later->reliable_mouse) {
+          if (!later || packet->reliable_mouse != later->reliable_mouse || packet->service_generation != later->service_generation) {
             break;
           }
           const auto batchable = reinterpret_cast<PNV_INPUT_HEADER>(later->bytes.data());
@@ -2264,10 +2272,21 @@ namespace input {
       }
       return;
     }
-    if (input->pointer_gate.closed()) {
-      return;
-    }
+    if (input->pointer_gate.closed()) return;
+
     auto &packet = std::get<queued_input_packet>(entry);
+    if (aurora::host_service::active()) {
+      if (!aurora::host_service::same_desktop(packet.service_generation, aurora::host_service::desktop_generation())) return;
+      if (input->service_generation && input->service_generation != packet.service_generation) {
+        release_display_pointer(*input, false, false);
+        reset_keyboard_keys();
+        input->shift_keys = {};
+        input->control_keys = {};
+        input->alt_keys = {};
+        input->shortcutFlags = 0;
+      }
+      input->service_generation = packet.service_generation;
+    }
     auto payload = reinterpret_cast<PNV_INPUT_HEADER>(packet.bytes.data());
     const auto magic = util::endian::little(payload->magic);
     if (magic == AURORA_DISPLAY_BARRIER) {
@@ -2283,7 +2302,7 @@ namespace input {
     }
 
     // Print the final input packet
-    input::print((void *) payload);
+    if (!aurora::host_service::active()) input::print((void *) payload);
 
     // Send the batched input to the OS
     switch (magic) {
@@ -2362,7 +2381,8 @@ namespace input {
     task_pool.push(passthrough_next_message, input);
   }
 
-  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data, bool reliable_mouse) {
+  void passthrough(std::shared_ptr<input_t> &input, std::vector<std::uint8_t> &&input_data,
+                   bool reliable_mouse, std::uint64_t service_generation) {
     if (!input) {
       return;
     }
@@ -2383,11 +2403,11 @@ namespace input {
     if (util::endian::little(header.magic) == AURORA_DISPLAY_BARRIER && !reliable_mouse) {
       return;
     }
-    enqueue_input_entry(input, queued_input_packet {std::move(input_data), reliable_mouse});
+    enqueue_input_entry(input, queued_input_packet {std::move(input_data), reliable_mouse, service_generation});
   }
 
   /** @brief Balance actual old-route button events before a display callback, then forget its viewport. */
-  void release_display_pointer(input_t &input, bool exact) {
+  void release_display_pointer(input_t &input, bool exact, bool discard_viewport) {
     ++input.legacy_release_epoch;
     if (input.mouse_left_button_timeout > DISABLE_LEFT_BUTTON_DELAY) {
       task_pool.cancel(input.mouse_left_button_timeout);
@@ -2410,8 +2430,10 @@ namespace input {
 #endif
     input.accumulated_vscroll_delta = 0;
     input.accumulated_hscroll_delta = 0;
-    input.touch_port = {};
-    input.touch_port_event->try_pop();
+    if (discard_viewport) {
+      input.touch_port = {};
+      input.touch_port_event->try_pop();
+    }
   }
 
   bool enqueue_display_switch(const std::shared_ptr<input_t> &input, std::uint32_t generation,
@@ -2653,7 +2675,7 @@ namespace input {
         return;
       }
 #endif
-      if (input->pointer_gate.legacy()) {
+      if (!aurora::host_service::active() && input->pointer_gate.legacy()) {
         platf::move_mouse(platf_input, 1, 1);
         platf::move_mouse(platf_input, -1, -1);
       }

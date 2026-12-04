@@ -552,6 +552,7 @@ namespace platf {
     std::int32_t row_pitch {};  ///< Bytes between consecutive image rows.
 
     std::optional<std::chrono::steady_clock::time_point> frame_timestamp;  ///< Capture timestamp associated with the frame.
+    std::uint64_t service_generation = 0;  ///< Desktop admission at Windows service DDA acquisition.
 
     /**
      * @brief Destroy the image.
