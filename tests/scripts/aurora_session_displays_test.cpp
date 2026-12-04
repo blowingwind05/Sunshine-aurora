@@ -139,6 +139,34 @@ namespace {
     require(session.cleanup() && driver.mounted.empty(), "clean up the create request fixture");
   }
 
+  /** @brief Failed encoder preflight must preserve the confirmed capture and its input generation. */
+  void check_encoder_preflight_rejection() {
+    capture_target capture;
+    capture.enable();
+    capture.set_inventory_source(10);
+    require(capture.submit(20) == submit_result::pending, "stage physical display switch before testing its encoder");
+    const auto first = capture.take_pending();
+    require(first && capture.reject_before_capture(*first), "reject an incompatible encoder before pausing capture");
+    const auto old = capture.snapshot();
+    require(old.active == 10 && old.failed == 20 && !old.pending && !old.first_frame &&
+            !capture.owns_override() && capture.video_allowed(10, 0, true), "preserve the original physical output");
+    require(!capture.begin(*first), "the rejected ticket cannot pause input later");
+
+    require(capture.submit(20) == submit_result::pending && !capture.snapshot().failed,
+      "a newly accepted selection clears the previous failure and gets a fresh generation");
+    const auto next = capture.take_pending();
+    require(next && next->generation > first->generation && capture.begin(*next), "start a verified capture");
+    require(!capture.reject_before_capture(*next) && capture.observe_source(20, false), "preflight rejection is unavailable after capture starts");
+    capture.video_sent(20, next->generation, 4, true);
+    require(capture.presented(next->generation, 4, [](display_id id) { return id == 20; }), "retain the exact presentation barrier");
+
+    require(capture.submit(30) == submit_result::pending, "request a second exact display");
+    const auto third = capture.take_pending();
+    require(third && capture.reject_before_capture(*third) && capture.owns_override() &&
+            capture.video_allowed(20, next->generation, false) && capture.viewport_generation(20) == next->generation,
+      "reject before capture without changing a previously confirmed exact viewport");
+  }
+
   /** @brief Exercise the session cap, idempotent replay and confirmed lease removal. */
   void check_lease_capacity() {
     fake_backend driver;
@@ -202,6 +230,7 @@ int main() {
   }
   check_create_requests();
   check_lease_capacity();
+  check_encoder_preflight_rejection();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};

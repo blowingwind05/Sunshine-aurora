@@ -171,6 +171,22 @@ namespace aurora::session_display {
       return state.pending;
     }
 
+    /**
+     * @brief Reject an unsupported selection while capture and input still use the confirmed source.
+     * @param request Claimed selection whose capture has not begun.
+     * @return True if the old route was preserved and the failure can be reported.
+     */
+    bool reject_before_capture(const switch_request &request) {
+      const std::lock_guard lock {mutex};
+      if (!taken || switching || state.source_lost || !state.active || state.pending != request) return false;
+      state.failed = request.id;
+      state.pending.reset();
+      taken = false;
+      // A previously confirmed exact route keeps its ownership.
+      exclusive = active_generation != 0;
+      return true;
+    }
+
     /** @brief Allow the capture worker to observe the target only after the input queue has been frozen. */
     bool begin(const switch_request &request) {
       const std::lock_guard lock {mutex};

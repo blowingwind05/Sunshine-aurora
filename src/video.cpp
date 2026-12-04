@@ -688,6 +688,18 @@ namespace video {
     config_t config;  ///< Stream or encoder configuration captured for the worker.
   };
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Exact output and mode accepted by a local encoder probe for this session. */
+  struct windows_display_encoding {
+    std::uint32_t target;  ///< The exact native display whose backend was verified.
+    std::shared_ptr<const encoder_t> encoder;  ///< Private capability snapshot for the selected codec.
+    std::shared_ptr<platf::display_t> display;  ///< Capturer handed off once to the capture worker.
+    bool hdr;  ///< The HDR transfer state verified against the previous display.
+  };
+
+  using windows_display_plan_t = sync_util::sync_t<std::shared_ptr<windows_display_encoding>>;
+#endif
+
   /**
    * @brief Asynchronous capture thread state.
    */
@@ -698,6 +710,9 @@ namespace video {
     safe::signal_t reinit_event;  ///< Reinit event.
     const encoder_t *encoder_p;  ///< Encoder p.
     sync_util::sync_t<std::weak_ptr<platf::display_t>> display_wp;  ///< Display wp.
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    windows_display_plan_t windows_display_plan;  ///< Current exact physical target and verified encoder.
+#endif
   };
 
   /**
@@ -1695,6 +1710,9 @@ namespace video {
     sync_util::sync_t<std::weak_ptr<platf::display_t>> &display_wp,
     safe::signal_t &reinit_event,
     const encoder_t &encoder
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    , windows_display_plan_t &windows_display_plan
+#endif
   ) {
     std::vector<capture_ctx_t> capture_ctxs;
 
@@ -1958,8 +1976,20 @@ namespace video {
               disp.reset();
 
               // Refresh display names since a display removal might have caused the reinitialization
+              auto capture_type = encoder.platform_formats->dev_type;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+              {
+                const auto lock = windows_display_plan.lock();
+                const auto &plan = *windows_display_plan;
+                if (plan && plan->target == aurora::session_display::windows_capture_target()) {
+                  capture_type = plan->encoder->platform_formats->dev_type;
+                  disp = std::exchange(plan->display, nullptr);
+                }
+              }
+              if (disp) break;
+#endif
               const bool fixed = std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); });
-              if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p, fixed)) {
+              if (!refresh_displays(capture_type, display_names, display_p, fixed)) {
                 return;
               }
 
@@ -1972,7 +2002,7 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+              reset_display(disp, capture_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
                 break;
               }
@@ -2597,8 +2627,9 @@ namespace video {
    * @param encoder Selected encoder.
    * @param channel_data Opaque channel data passed to packets.
    * @param bitrate Optional per-session request mailbox.
+   * @return False if the encoder failed to start or encode.
    */
-  void encode_run(
+  bool encode_run(
     std::int64_t &frame_nr,  // Keep the encoder PTS monotonic across RTP wrap and reinit.
     safe::mail_t mail,
     img_event_t images,
@@ -2619,7 +2650,7 @@ namespace video {
 #endif
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return;
+      return false;
     }
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
@@ -2656,7 +2687,7 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return;
+        return false;
       }
     }
 
@@ -2708,17 +2739,17 @@ namespace video {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
-            return;
+            return false;
           }
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
           if (config.aurora_session_display_fixed && !observe_capture_source(*session, *img, frame_nr, channel_data)) {
             shutdown_event->raise(true);
-            return;
+            return false;
           }
 #elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
           if (!observe_windows_capture_source(*session, *disp, frame_nr, channel_data)) {
             shutdown_event->raise(true);
-            return;
+            return false;
           }
 #endif
         } else if (!images->running()) {
@@ -2758,7 +2789,7 @@ namespace video {
       }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, service_generation)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
-        return;
+        return false;
       }
 
       session->request_normal_frame();
@@ -2767,6 +2798,7 @@ namespace video {
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
       platf::enable_mouse_keys();
     }
+    return true;
   }
 
   /**
@@ -3226,9 +3258,37 @@ namespace video {
         continue;
       }
 
-      auto &encoder = *chosen_encoder;
+      const auto *encoder = ref->encoder_p;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      std::shared_ptr<const encoder_t> verified_encoder;
+      const bool service = aurora::host_service::active();
+      if (!service) {
+        std::uint32_t target;
+        bool expected_hdr = false;
+        {
+          const auto lock = ref->windows_display_plan.lock();
+          target = aurora::session_display::windows_capture_target();
+          const auto &plan = *ref->windows_display_plan;
+          if (plan && plan->target == target) {
+            verified_encoder = plan->encoder;
+            expected_hdr = plan->hdr;
+          }
+        }
+        if (target && target != display->aurora_display_id) {
+          std::this_thread::sleep_for(20ms);
+          continue;
+        }
+        if (verified_encoder) {
+          if (expected_hdr != (config.dynamicRange && display->is_hdr())) {
+            BOOST_LOG(error) << "Aurora exact display HDR mode changed before the encoder could start";
+            return;
+          }
+          encoder = verified_encoder.get();
+        }
+      }
+#endif
 
-      auto encode_device = make_encode_device(*display, encoder, config);
+      auto encode_device = make_encode_device(*display, *encoder, config);
       if (!encode_device) {
         if (!aurora::host_service::active()) return;
 
@@ -3253,7 +3313,7 @@ namespace video {
       }
       hdr_event->raise(std::move(hdr_info));
 
-      encode_run(
+      [[maybe_unused]] const bool encoded = encode_run(
         frame_nr,
         mail,
         images,
@@ -3261,10 +3321,16 @@ namespace video {
         display,
         std::move(encode_device),
         ref->reinit_event,
-        *ref->encoder_p,
+        *encoder,
         channel_data,
         bitrate
       );
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (!encoded && !service && aurora::session_display::windows_capture_target() && !ref->reinit_event.peek()) {
+        BOOST_LOG(error) << "Aurora could not keep the negotiated encoder on the current display; ending its video stream";
+        return;
+      }
+#endif
     }
   }
 
@@ -3380,6 +3446,142 @@ namespace video {
 
     return flag;
   }
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /**
+   * @brief Make a private capability snapshot and prove the exact stream mode on an isolated encode queue.
+   * @param candidate Existing encoder definition, whose global probe flags are never modified.
+   * @param display Exact capture output that will feed this encoder.
+   * @param config Effective video mode of the current stream.
+   * @return A validated encoder with capabilities scoped to this exact mode.
+   */
+  static std::shared_ptr<const encoder_t> probe_windows_display_encoder(const encoder_t &candidate,
+                                                                      const std::shared_ptr<platf::display_t> &display,
+                                                                      const config_t &config) {
+    const auto &name = candidate.codec_from_config(config).name;
+    if (name.empty() || !display->is_codec_supported(name, config) ||
+        (config.chromaSamplingType && !(candidate.flags & YUV444_SUPPORT))) return {};
+
+    std::unique_ptr<const encoder_platform_formats_t> formats;
+    if (const auto *avcodec = dynamic_cast<const encoder_platform_formats_avcodec *>(candidate.platform_formats.get())) {
+      if (!avcodec_find_encoder_by_name(name.c_str())) return {};
+      formats = std::make_unique<encoder_platform_formats_avcodec>(*avcodec);
+    } else if (const auto *native = dynamic_cast<const encoder_platform_formats_nvenc *>(candidate.platform_formats.get())) {
+      formats = std::make_unique<encoder_platform_formats_nvenc>(*native);
+    } else {
+      return {};
+    }
+    auto encoder = std::make_shared<encoder_t>(candidate.name, std::move(formats),
+      candidate.av1, candidate.hevc, candidate.h264, candidate.flags);
+    auto &codec = config.videoFormat == 1 ? encoder->hevc : config.videoFormat == 2 ? encoder->av1 : encoder->h264;
+    // Allow one attempt at the requested mode, then verify it with the actual
+    // device, pixel formats, codec options and encoded keyframe.
+    codec.capabilities.set();
+    auto device = make_encode_device(*display, *encoder, config);
+    if (!device) return {};
+    auto probe = make_encode_session(display.get(), *encoder, config, display->width, display->height, std::move(device));
+    if (!probe) return {};
+    const auto image = display->alloc_img();
+    if (!image || display->dummy_img(image.get()) || probe->convert(*image)) return {};
+
+    // The stream broadcaster must never see this synthetic frame.
+    const auto probe_mail = std::make_shared<safe::mail_raw_t>();
+    auto packets = probe_mail->queue<packet_t>("aurora-display-probe");
+    probe->request_idr_frame();
+    for (std::int64_t pts = 1; pts <= 8; ++pts) {
+      if (encode(pts, *probe, packets, nullptr, {})) return {};
+      auto packet = packets->pop(0ms);
+      if (!packet) continue;
+      if (!packet->is_idr() || !packet->data_size()) return {};
+      const auto codec_id = config.videoFormat == 2 ? AV_CODEC_ID_AV1 :
+                            config.videoFormat == 1 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
+      const auto verified = cbs::exact_video_mode(
+        {reinterpret_cast<const std::uint8_t *>(packet->data()), static_cast<std::size_t>(packet->data_size())}, codec_id,
+        config.dynamicRange ? 10 : 8, config.chromaSamplingType == 1, config.dynamicRange && display->is_hdr());
+      if (!verified) {
+        BOOST_LOG(warning) << "Encoder "sv << name << " did not produce the negotiated video mode";
+        return {};
+      }
+      codec[encoder_t::VUI_PARAMETERS] = *verified;
+      return encoder;
+    }
+    return {};
+  }
+
+  std::shared_ptr<windows_display_encoding> prepare_windows_display_encoding(config_t config, std::uint32_t previous,
+                                                                           std::uint32_t target) {
+    auto ref = capture_thread_async.ref();
+    if (!ref || ref->reinit_event.peek()) return {};
+    std::shared_ptr<platf::display_t> current;
+    {
+      const auto lock = ref->display_wp.lock();
+      current = ref->display_wp->lock();
+    }
+    if (!current || !previous || current->aurora_display_id != previous) return {};
+    config = resolve_dynamic_range(*ref->encoder_p, config);
+    const auto was_hdr = config.dynamicRange && current->is_hdr();
+    current.reset();
+
+    std::shared_ptr<const encoder_t> current_encoder;
+    {
+      const auto lock = ref->windows_display_plan.lock();
+      const auto &plan = *ref->windows_display_plan;
+      if (plan && plan->target == previous) current_encoder = plan->encoder;
+    }
+    const auto *preferred = current_encoder ? current_encoder.get() : ref->encoder_p;
+
+    const auto name = aurora::session_display::windows_capture_name(target);
+    if (!name) return {};
+    const auto open = [&](platf::mem_type_e type) -> std::shared_ptr<platf::display_t> {
+      auto display = platf::display(type, *name, config);
+      if (!display || display->aurora_display_id != target || was_hdr != (config.dynamicRange && display->is_hdr())) return {};
+      return display;
+    };
+    const auto verify = [&](const encoder_t &candidate, const std::shared_ptr<platf::display_t> &display)
+      -> std::shared_ptr<windows_display_encoding> {
+      if (auto encoder = probe_windows_display_encoder(candidate, display, config)) {
+        BOOST_LOG(info) << "Aurora verified "sv << encoder->codec_from_config(config).name << " for exact display "sv << target;
+        return std::make_shared<windows_display_encoding>(windows_display_encoding {target, std::move(encoder), display, was_hdr});
+      }
+      return {};
+    };
+    const auto try_software = [&](const encoder_t &candidate) -> std::shared_ptr<windows_display_encoding> {
+      // Software encoding requires RAM capture and the exact linked FFmpeg codec.
+      const auto &codec = candidate.codec_from_config(config).name;
+      if (!codec.empty() && avcodec_find_encoder_by_name(codec.c_str())) {
+        if (auto display = open(platf::mem_type_e::system)) return verify(candidate, display);
+      }
+      return {};
+    };
+    const bool software_first = preferred->platform_formats->dev_type == platf::mem_type_e::system;
+    if (software_first) {
+      if (auto plan = try_software(*preferred)) return plan;
+    }
+    if (auto display = open(platf::mem_type_e::dxgi)) {
+      const std::array<const encoder_t *, 5> candidates {preferred, &quicksync, &nvenc, &amdvce, &mediafoundation};
+      for (auto next = candidates.begin(); next != candidates.end(); ++next) {
+        const auto *candidate = *next;
+        if (candidate->platform_formats->dev_type != platf::mem_type_e::dxgi ||
+            std::any_of(candidates.begin(), next, [candidate](const auto *earlier) { return earlier->name == candidate->name; })) continue;
+        if (auto plan = verify(*candidate, display)) return plan;
+      }
+    }
+    if (!software_first) {
+      if (auto plan = try_software(software)) return plan;
+    }
+    BOOST_LOG(warning) << "Aurora exact display "sv << target << " cannot encode the current video mode; retaining display "sv << previous;
+    return {};
+  }
+
+  bool activate_windows_display_encoding(std::uint32_t target, std::shared_ptr<windows_display_encoding> prepared) {
+    auto ref = capture_thread_async.ref();
+    if (!ref || (prepared && prepared->target != target)) return false;
+    const auto lock = ref->windows_display_plan.lock();
+    *ref->windows_display_plan = std::move(prepared);
+    aurora::session_display::set_windows_capture_target(target);
+    return true;
+  }
+#endif
 
   /**
    * @brief Validate encoder before it is used.
@@ -4036,6 +4238,9 @@ namespace video {
       std::ref(capture_thread_ctx.display_wp),
       std::ref(capture_thread_ctx.reinit_event),
       std::ref(*capture_thread_ctx.encoder_p)
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      , std::ref(capture_thread_ctx.windows_display_plan)
+#endif
     };
 
     return 0;
@@ -4048,6 +4253,9 @@ namespace video {
     capture_thread_ctx.capture_ctx_queue->stop();
 
     capture_thread_ctx.capture_thread.join();
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    capture_thread_ctx.windows_display_plan = nullptr;
+#endif
   }
 
   /**

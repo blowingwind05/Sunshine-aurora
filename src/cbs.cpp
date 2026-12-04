@@ -5,6 +5,12 @@
 extern "C" {
 // lib includes
 #include <libavcodec/avcodec.h>
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  // FFmpeg's internal C struct uses the C++ keyword 'class' as a field name.
+  #define class av_class
+  #include <libavcodec/cbs_av1.h>
+  #undef class
+#endif
 #include <libavcodec/cbs_h264.h>
 #include <libavcodec/cbs_h265.h>
 #include <libavcodec/h264_levels.h>
@@ -294,4 +300,43 @@ namespace cbs {
 
     return ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps->vui_parameters_present_flag;
   }
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  std::optional<bool> exact_video_mode(std::span<const std::uint8_t> bytes, int codec_id,
+                                       int bit_depth, bool yuv444, bool hdr) {
+    constexpr auto free_packet = [](AVPacket *packet) { av_packet_free(&packet); };
+    std::unique_ptr<AVPacket, decltype(free_packet)> packet {av_packet_alloc()};
+    if (!packet || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) || av_new_packet(packet.get(), static_cast<int>(bytes.size())) < 0) return {};
+    std::memcpy(packet->data, bytes.data(), bytes.size());
+
+    cbs::ctx_t ctx;
+    if (ff_cbs_init(&ctx, static_cast<AVCodecID>(codec_id), nullptr)) return {};
+    cbs::frag_t frag;
+    if (ff_cbs_read_packet(ctx.get(), &frag, packet.get()) < 0) return {};
+
+    const auto check_sps = [=](const auto *sps) -> std::optional<bool> {
+      if (!sps || sps->chroma_format_idc != (yuv444 ? 3 : 1) ||
+          sps->bit_depth_luma_minus8 + 8 != bit_depth || sps->bit_depth_chroma_minus8 + 8 != bit_depth) return {};
+      const bool pq = sps->vui_parameters_present_flag && sps->vui.colour_description_present_flag &&
+                      sps->vui.transfer_characteristics == AVCOL_TRC_SMPTE2084;
+      if (pq != hdr) return {};
+      return sps->vui_parameters_present_flag != 0;
+    };
+    if (codec_id == AV_CODEC_ID_H264) {
+      return check_sps(static_cast<const CodedBitstreamH264Context *>(ctx->priv_data)->active_sps);
+    }
+    if (codec_id == AV_CODEC_ID_HEVC) {
+      return check_sps(static_cast<const CodedBitstreamH265Context *>(ctx->priv_data)->active_sps);
+    }
+    if (codec_id != AV_CODEC_ID_AV1) return {};
+    const auto *sequence = static_cast<const CodedBitstreamAV1Context *>(ctx->priv_data)->sequence_header;
+    if (!sequence) return {};
+    const auto &color = sequence->color_config;
+    const int depth = color.twelve_bit ? 12 : color.high_bitdepth ? 10 : 8;
+    const bool pq = color.color_description_present_flag && color.transfer_characteristics == AVCOL_TRC_SMPTE2084;
+    if (color.mono_chrome || depth != bit_depth || color.subsampling_x != !yuv444 ||
+        color.subsampling_y != !yuv444 || pq != hdr) return {};
+    return true;
+  }
+#endif
 }  // namespace cbs

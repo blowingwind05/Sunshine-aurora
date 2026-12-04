@@ -732,6 +732,28 @@ namespace video {
    */
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config);
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  struct windows_display_encoding;  ///< Validated capture and codec for a Windows physical display switch.
+
+  /**
+   * @brief Verify the negotiated video mode against the exact requested output before pausing input.
+   * @param config Client's negotiated video configuration.
+   * @param previous Last confirmed capture output ID.
+   * @param target Requested physical capture output ID.
+   * @return The prepared capture, or null if its equivalent encoder could not be verified.
+   */
+  std::shared_ptr<windows_display_encoding> prepare_windows_display_encoding(
+    config_t config, std::uint32_t previous, std::uint32_t target);
+
+  /**
+   * @brief Hand the prepared capture to the async worker and publish its exact target.
+   * @param target ID whose capture should replace the current one.
+   * @param prepared Validated capture for a physical output. A null plan uses the original encoder.
+   * @return True when the running capture worker can consume the selection.
+   */
+  bool activate_windows_display_encoding(std::uint32_t target, std::shared_ptr<windows_display_encoding> prepared);
+#endif
+
   /**
    * @brief Capture and encode video for a streaming session.
    *

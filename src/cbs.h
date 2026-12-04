@@ -4,6 +4,11 @@
  */
 #pragma once
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  #include <optional>
+  #include <span>
+#endif
+
 // local includes
 #include "utility.h"
 
@@ -60,4 +65,18 @@ namespace cbs {
    * @return `true` when the packet's active SPS advertises VUI parameters.
    */
   bool validate_sps(const AVPacket *packet, int codec_id);
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /**
+   * @brief Verify the encoded sequence header for a trial exact-display keyframe.
+   * @param bytes Encoded H.264, HEVC or AV1 keyframe and sequence headers.
+   * @param codec_id FFmpeg codec identifier.
+   * @param bit_depth The stream's existing bit depth.
+   * @param yuv444 Whether the stream negotiated 4:4:4.
+   * @param hdr Whether the stream is using PQ transfer.
+   * @return Whether VUI is already present, or no value if the encoding changed the mode.
+   */
+  std::optional<bool> exact_video_mode(std::span<const std::uint8_t> bytes, int codec_id,
+                                       int bit_depth, bool yuv444, bool hdr);
+#endif
 }  // namespace cbs
