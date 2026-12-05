@@ -933,7 +933,9 @@ namespace rtsp_stream {
         const bool display_off = stream::session::aurora_displays_owned(*slot);
         if ((!screensaver && !display_off) || stream::session::state(*slot) != stream::session::state_e::RUNNING)
           continue;
-        if ((display_off && !stream::session::aurora_displays_closed(*slot)) ||
+        const bool service_curtain_lost = screensaver && aurora::host_service::active() &&
+          aurora::host_service::ordinary_desktop_allowed() && !display_device::aurora_screensaver_active();
+        if ((display_off && !stream::session::aurora_displays_closed(*slot)) || service_curtain_lost ||
             !nvhttp::aurora_screensaver_client_authorized(stream::session::client_cert(*slot))) {
           BOOST_LOG(warning) << "Aurora session privacy lost its display or authorization; ending its stream";
           stream::session::stop(*slot);
