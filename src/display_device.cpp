@@ -827,16 +827,17 @@ namespace display_device {
   }
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-  void aurora_request_capture_display_wake() {
-    if (config::aurora_display_exclusive || config::aurora_privacy_screensaver) return;
+  bool aurora_request_capture_display_wake() {
+    if (config::aurora_display_exclusive || config::aurora_privacy_screensaver) return false;
 
     // A one-shot request also works before DXGI enumerates an active output.
     // The capture itself owns any longer-lived display power requirement.
     if (SetThreadExecutionState(ES_DISPLAY_REQUIRED)) {
       BOOST_LOG(info) << "Aurora requested display wake before opening Windows capture";
-    } else {
-      BOOST_LOG(warning) << "Aurora could not request display wake before opening Windows capture";
+      return true;
     }
+    BOOST_LOG(warning) << "Aurora could not request display wake before opening Windows capture";
+    return false;
   }
 #endif
 

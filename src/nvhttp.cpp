@@ -1709,6 +1709,24 @@ namespace nvhttp {
     return false;
   }
 
+  /** @brief Request a wake only when an authenticated, encrypted stream opens the desktop. */
+  bool wake_display_for_new_stream([[maybe_unused]] const rtsp_stream::launch_session_t &session) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    return session.rtsp_cipher && !session.client_cert.empty() &&
+           display_device::aurora_request_capture_display_wake();
+#else
+    return false;
+#endif
+  }
+
+  /** @brief Retry the first probe once when Windows may still be restoring the output. */
+  int probe_encoders_after_wake(bool wake_requested) {
+    const auto result = video::probe_encoders();
+    if (result == 0 || !wake_requested) return result;
+    std::this_thread::sleep_for(250ms);
+    return video::probe_encoders();
+  }
+
   /**
    * @brief Launch the requested application for a GameStream session.
    *
@@ -1790,6 +1808,8 @@ namespace nvhttp {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       if (!aurora_check_display(tree, true)) return;
 #endif
+      const auto wake_requested = wake_display_for_new_stream(*launch_session);
+
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
@@ -1805,7 +1825,7 @@ namespace nvhttp {
       // encoder matches the active GPU (which could have changed
       // due to hotplugging, driver crash, primary monitor change,
       // or any number of other factors).
-      if (video::probe_encoders()) {
+      if (probe_encoders_after_wake(wake_requested)) {
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
         tree.put("root.gamesession", 0);
@@ -1934,6 +1954,8 @@ namespace nvhttp {
       if (!aurora_check_display(tree, true)) return;
       revert_privacy_configuration = !config::aurora_display_id.empty();
 #endif
+      const auto wake_requested = wake_display_for_new_stream(*launch_session);
+
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
       // change the active displays.
@@ -1946,7 +1968,7 @@ namespace nvhttp {
       // encoder matches the active GPU (which could have changed
       // due to hotplugging, driver crash, primary monitor change,
       // or any number of other factors).
-      if (video::probe_encoders()) {
+      if (probe_encoders_after_wake(wake_requested)) {
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 503);
         tree.put("root.<xmlattr>.status_message", "Failed to initialize video capture/encoding. Is a display connected and turned on?");
