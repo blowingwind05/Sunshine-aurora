@@ -14,6 +14,13 @@
 #endif
 
 namespace aurora::host_service {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  using desktop_kind = AuroraHostServiceDesktop;  ///< Authorized desktop kind from the host runtime.
+#else
+  /** @brief This build has no service desktop. */
+  enum class desktop_kind { Denied };
+#endif
+
   /** @brief Whether this engine instance was launched as a managed service worker. */
   inline bool active() {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -23,35 +30,26 @@ namespace aurora::host_service {
 #endif
   }
 
-  /** @brief Accept the current desktop only with runtime authorization in service mode. */
-  inline bool desktop_allowed() {
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    return !active() || auroraHostServiceDesktopAllowed();
-#else
-    return true;
-#endif
-  }
-
   /**
-   * @brief Invalidate queued data from a desktop when capture is lost or policy denies it.
+   * @brief Retire queued data when the desktop changes, access is denied, or capture is lost.
    *
-   * The runtime decision and desktop generation are observed under the same lock.
-   * A rejected observation latches an invalidation even if the next poll is allowed.
+   * Read the runtime policy under the same lock as the generation update so that
+   * capture, network and input observe desktop changes in the same order.
    */
   class desktop_access_t {
   public:
     /**
      * @brief Sample authorization in order with capture invalidation.
-     * @param allowed Callable querying current desktop admission.
+     * @param read_desktop Callable returning the desktop admitted by the runtime.
      * @return Current generation when allowed, or zero while denied.
      */
-    template<class Check>
-    std::uint64_t observe(Check allowed) {
+    template<class ReadDesktop>
+    std::uint64_t observe(ReadDesktop read_desktop) {
       std::lock_guard lock {mutex};
-      const bool now_allowed = allowed();
-      if (!now_allowed && was_allowed) ++generation;
-      was_allowed = now_allowed;
-      return now_allowed ? generation : 0;
+      const auto current = read_desktop();
+      if (previous != desktop_kind::Denied && current != previous) ++generation;
+      previous = current;
+      return current == desktop_kind::Denied ? 0 : generation;
     }
 
     /** @brief Retire a lost capture even when the runtime still allows the desktop. */
@@ -63,7 +61,7 @@ namespace aurora::host_service {
   private:
     std::mutex mutex;  ///< Serialize policy observations and capture invalidation.
     std::uint64_t generation = 1;  ///< Nonzero identifier for the current desktop generation.
-    bool was_allowed = false;  ///< Previous runtime decision.
+    desktop_kind previous = desktop_kind::Denied;  ///< Last observed runtime decision.
   };
 
   /** @brief Service-wide desktop generation shared by capture, network and input. */
@@ -71,7 +69,16 @@ namespace aurora::host_service {
 
   /** @brief Read the allowed generation in service mode, or zero without a service lease. */
   inline std::uint64_t desktop_generation() {
-    return active() ? desktop_access.observe(desktop_allowed) : 0;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    return active() ? desktop_access.observe(auroraHostServiceDesktop) : 0;
+#else
+    return 0;
+#endif
+  }
+
+  /** @brief Check admission and record changes even when the caller only needs a boolean. */
+  inline bool desktop_allowed() {
+    return !active() || desktop_generation() != 0;
   }
 
   /**

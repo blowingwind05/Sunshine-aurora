@@ -7,11 +7,12 @@
  */
 #include "src/platform/windows/aurora_capture_desktop.h"
 
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
   bool managed = false;  ///< Service mode requested by the runtime fixture.
-  bool allowed = false;  ///< Current desktop allowed by the runtime fixture.
+  auto desktop = AuroraHostServiceDesktop::Denied;  ///< Current desktop observed by the runtime fixture.
   int desktop_queries = 0;  ///< Number of policy requests forwarded to the runtime.
 }
 
@@ -21,42 +22,63 @@ bool auroraHostServiceMode() {
 }
 
 /** @brief Stub the runtime's dynamic desktop decision. */
-bool auroraHostServiceDesktopAllowed() {
+AuroraHostServiceDesktop auroraHostServiceDesktop() {
   ++desktop_queries;
-  return allowed;
+  return desktop;
 }
 
-/** @brief Verify user-mode bypass, allowed service desktop, and fail-closed capture. */
+/** @brief Verify service admission, desktop generation changes and fail-closed capture. */
 int main() {
-  using aurora::host_service::desktop_allowed;
-  if (!desktop_allowed() || desktop_queries != 0) return EXIT_FAILURE;
+  using namespace aurora::host_service;
+  using namespace std::chrono_literals;
+  using Desktop = AuroraHostServiceDesktop;
+
+  if (!desktop_allowed() || desktop_generation() || desktop_queries != 0) return EXIT_FAILURE;
 
   managed = true;
-  allowed = true;
-  if (!desktop_allowed() || desktop_queries != 1) return EXIT_FAILURE;
+  desktop = Desktop::Ordinary;
+  const auto ordinary = desktop_generation();
+  if (!ordinary || !desktop_allowed() || !same_desktop(ordinary, desktop_generation())) return EXIT_FAILURE;
 
-  allowed = false;
+  desktop = Desktop::Locked;
+  const auto locked = desktop_generation();
+  if (!locked || same_desktop(ordinary, locked) || !same_desktop(locked, desktop_generation())) {
+    std::fputs("The first locked observation must retire the ordinary desktop generation.\n", stderr);
+    return EXIT_FAILURE;
+  }
+
+  desktop = Desktop::Ordinary;
+  const auto unlocked = desktop_generation();
+  if (!unlocked || same_desktop(locked, unlocked) || same_desktop(ordinary, unlocked)) {
+    std::fputs("Unlock must retire the locked desktop generation without reviving the original one.\n", stderr);
+    return EXIT_FAILURE;
+  }
+
+  desktop = Desktop::Denied;
+  const auto previous_queries = desktop_queries;
   bool capture_attempted = false;
   const auto result = platf::capture_desktop::on_input_desktop([&] {
     capture_attempted = true;
     return S_OK;
   });
-  if (result != E_ACCESSDENIED || capture_attempted || desktop_queries != 2) return EXIT_FAILURE;
+  if (result != E_ACCESSDENIED || capture_attempted || desktop_queries != previous_queries + 1) return EXIT_FAILURE;
 
-  using namespace aurora::host_service;
-  using namespace std::chrono_literals;
-  desktop_access_t access;
-  allowed = true;
-  const auto initial = access.observe(desktop_allowed);
-  if (!same_desktop(initial, access.observe(desktop_allowed))) return EXIT_FAILURE;
-  allowed = false;
-  if (access.observe(desktop_allowed) || access.observe(desktop_allowed)) return EXIT_FAILURE;
-  allowed = true;
-  const auto locked = access.observe(desktop_allowed);
-  if (!locked || same_desktop(initial, locked)) return EXIT_FAILURE;
-  access.invalidate_capture();
-  const auto unlocked = access.observe(desktop_allowed);
-  if (!unlocked || same_desktop(locked, unlocked)) return EXIT_FAILURE;
+  desktop = Desktop::Ordinary;
+  const auto after_guard_denial = desktop_generation();
+  if (!after_guard_denial || same_desktop(unlocked, after_guard_denial)) return EXIT_FAILURE;
+
+  desktop = Desktop::Denied;
+  const auto denied = desktop_generation();
+  if (denied || same_desktop(after_guard_denial, denied) || same_desktop(denied, denied) || desktop_generation()) {
+    return EXIT_FAILURE;
+  }
+
+  desktop = Desktop::Ordinary;
+  const auto recovered = desktop_generation();
+  if (!recovered || same_desktop(after_guard_denial, recovered)) return EXIT_FAILURE;
+  desktop_access.invalidate_capture();
+  const auto after_capture_loss = desktop_generation();
+  if (!after_capture_loss || same_desktop(recovered, after_capture_loss)) return EXIT_FAILURE;
 
   std::optional<std::chrono::steady_clock::time_point> since;
   const auto now = std::chrono::steady_clock::now();
