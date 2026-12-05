@@ -1677,6 +1677,9 @@ namespace nvhttp {
     return true;
   }
 
+  constexpr auto display_startup_grace = 3s;
+  constexpr auto display_probe_interval = 250ms;
+
   /**
    * @brief Require a validated encoder before advertising a service launch ticket.
    * @param tree Response updated if no encoder can be validated yet.
@@ -1688,7 +1691,7 @@ namespace nvhttp {
 
     // A worker can start between Default and Winlogon. Allow the first probe
     // to retry when the desktop returns, without negotiating invented capabilities.
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + display_startup_grace;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     bool wake_pending = true;
 #endif
@@ -1700,7 +1703,7 @@ namespace nvhttp {
         if (video::probe_encoders() == 0) return true;
       }
       if (std::chrono::steady_clock::now() >= deadline) break;
-      std::this_thread::sleep_for(100ms);
+      std::this_thread::sleep_for(display_probe_interval);
     } while (std::chrono::steady_clock::now() < deadline);
 
     tree.put(success_field, 0);
@@ -1719,12 +1722,15 @@ namespace nvhttp {
 #endif
   }
 
-  /** @brief Retry the first probe once when Windows may still be restoring the output. */
+  /** @brief Give a display that was just woken time to become available. */
   int probe_encoders_after_wake(bool wake_requested) {
-    const auto result = video::probe_encoders();
-    if (result == 0 || !wake_requested) return result;
-    std::this_thread::sleep_for(250ms);
-    return video::probe_encoders();
+    const auto deadline = std::chrono::steady_clock::now() + display_startup_grace;
+    auto result = video::probe_encoders();
+    while (result != 0 && wake_requested && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(display_probe_interval);
+      result = video::probe_encoders();
+    }
+    return result;
   }
 
   /**
