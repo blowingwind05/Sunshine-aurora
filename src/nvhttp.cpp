@@ -727,7 +727,7 @@ namespace nvhttp {
     launch_session->client_cert = identity ? identity->first : last_verified_client_cert;
     launch_session->client_name = identity ? identity->second : last_verified_client_name;
 #ifdef AURORA_SUNSHINE_HOST
-    if (!aurora::host_service::active() && identity && launch_session->rtsp_cipher) {
+    if (identity && launch_session->rtsp_cipher) {
       auto id = get_arg(args, "auroraSafetySession", "");
       if (aurora::session_safety::valid_id(id)) {
         launch_session->aurora_safety_id = std::move(id);
@@ -2623,14 +2623,6 @@ namespace nvhttp {
         aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
       };
 #endif
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-      https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-        aurora_video_bitrate(https_server, resp, req);
-      };
-      https_server.resource["^/aurora-video-bitrate-v2$"]["GET"] = [](resp_https_t resp, req_https_t req) {
-        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "unavailable", {{"Allow", "POST"}});
-      };
-#endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       https_server.resource["^/aurora-power$"]["POST"] = authorized(aurora_power);
       https_server.resource["^/aurora-power$"]["GET"] = [](resp_https_t resp, req_https_t) {
@@ -2641,15 +2633,24 @@ namespace nvhttp {
 #ifdef AURORA_SUNSHINE_HOST
       https_server.resource["^/aurora-wallpaper$"]["GET"] = authorized(aurora_wallpaper);
 #endif
-#ifdef AURORA_SUNSHINE_HOST
-      https_server.resource["^/aurora-session-safety$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-        aurora_session_safety(https_server, resp, req);
-      };
-      https_server.resource["^/aurora-session-safety$"]["GET"] = [](resp_https_t resp, req_https_t) {
-        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
-      };
-#endif
     }
+    // These controls reuse the paired stream and affect only its encoder and audio samples in service mode.
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+      aurora_video_bitrate(https_server, resp, req);
+    };
+    https_server.resource["^/aurora-video-bitrate-v2$"]["GET"] = [](resp_https_t resp, req_https_t req) {
+      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "unavailable", {{"Allow", "POST"}});
+    };
+#endif
+#ifdef AURORA_SUNSHINE_HOST
+    https_server.resource["^/aurora-session-safety$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+      aurora_session_safety(https_server, resp, req);
+    };
+    https_server.resource["^/aurora-session-safety$"]["GET"] = [](resp_https_t resp, req_https_t) {
+      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+    };
+#endif
     https_server.resource["^/launch$"]["GET"] = [&host_audio, &https_server](auto resp, auto req) {
 #ifdef AURORA_SUNSHINE_HOST
       const auto identity = aurora_verified_peer(https_server, *req);

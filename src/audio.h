@@ -205,11 +205,13 @@ namespace audio {
   class aurora_live_audio_t {
   public:
     /** @brief Start with no active host playback override. */
-    aurora_live_audio_t() = default;
+    explicit aurora_live_audio_t(bool allow_host_controls = true):
+        host_controls {allow_host_controls} {}
 
     /** @brief Restore host playback if the owner dropped the state without finalizing it. */
     ~aurora_live_audio_t();
 
+    const bool host_controls;  ///< Whether session controls can change local playback and desktop state.
     std::atomic_bool available {false};  ///< An attached worker can currently change local playback.
     std::atomic_bool initialized {false};  ///< Audio setup has confirmed the initial playback state and capabilities.
     std::atomic_bool muted {false};  ///< Last applied local playback state, including across a detach.

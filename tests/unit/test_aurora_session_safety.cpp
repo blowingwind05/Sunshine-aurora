@@ -72,6 +72,28 @@ namespace {
     EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}), "unavailable");
   }
 
+  TEST(AuroraSessionSafety, ProtectedStreamSharesGainButCannotChangeDesktopOrOutputs) {
+    safety::sessions_t registry;
+    auto session = registry.attach(owner, id, true, false);
+    ASSERT_TRUE(session);
+    EXPECT_FALSE(session->audio->requested_muted.load());
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_set, 40}), "unavailable");
+    session->streaming.store(true);
+    session->audio->initialized.store(true);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::status}), "ok 0 1 0 0 0 0");
+    EXPECT_EQ(registry.command("other-client", {id, safety::action_t::gain_set, 40}), "unavailable");
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_set, 40}), "gain 40");
+    EXPECT_EQ(session->audio->capture_gain.load(), 40u);
+    for (const auto action : {safety::action_t::mute_on, safety::action_t::mute_off,
+                              safety::action_t::restore_on, safety::action_t::restore_off,
+                              safety::action_t::lock_on, safety::action_t::lock_off}) {
+      EXPECT_EQ(registry.command(owner, {id, action}), "unsupported");
+    }
+    ASSERT_TRUE(registry.detach(session));
+    ASSERT_EQ(registry.attach(owner, id, false, false), session);
+    EXPECT_EQ(registry.command(owner, {id, safety::action_t::gain_status}), "gain 40");
+  }
+
   TEST(AuroraSessionSafety, LiveAndLegacyStreamsCannotShareHostControls) {
     safety::sessions_t registry;
     auto active = registry.attach(owner, id, false);

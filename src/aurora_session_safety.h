@@ -103,9 +103,11 @@ namespace aurora::session_safety {
      * @param owner Paired certificate from the encrypted playback setup.
      * @param id Optional session ID received on launch or resume.
      * @param desired_mute Initial local audio behavior negotiated for playback.
+     * @param host_controls Whether the worker may also apply local output and desktop policies.
      * @return Logical session state available to the audio and video workers.
      */
-    std::shared_ptr<session_t> attach(std::string_view owner, std::string_view id, bool desired_mute) {
+    std::shared_ptr<session_t> attach(std::string_view owner, std::string_view id, bool desired_mute,
+                                      bool host_controls = true) {
       std::lock_guard guard {mutex_};
       ++playbacks_;
       const bool matching = session_ && session_->owner == owner && session_->id == id;
@@ -124,8 +126,8 @@ namespace aurora::session_safety {
       session_ = std::make_shared<session_t>();
       session_->owner = owner;
       session_->id = id;
-      session_->audio = std::make_shared<audio::aurora_live_audio_t>();
-      session_->audio->requested_muted.store(desired_mute);
+      session_->audio = std::make_shared<audio::aurora_live_audio_t>(host_controls);
+      session_->audio->requested_muted.store(host_controls && desired_mute);
       ++revision_;
       return session_;
     }
@@ -201,9 +203,9 @@ namespace aurora::session_safety {
       auto &audio = *session.audio;
       const bool starting = request.action == action_t::status &&
                             (!streaming || !audio.initialized.load(std::memory_order_acquire));
-      const bool mute_available = audio.available.load();
+      const bool mute_available = audio.host_controls && audio.available.load();
       const bool keep_muted_available = mute_available && audio.keep_muted_available();
-      const bool lock_available = platf::aurora_safety::lock_available();
+      const bool lock_available = audio.host_controls && platf::aurora_safety::lock_available();
       switch (request.action) {
         case action_t::status:
           break;
@@ -214,6 +216,7 @@ namespace aurora::session_safety {
           audio.requested_muted.store(*session.mute_target);
           break;
         case action_t::restore_on:
+          if (!audio.host_controls) return "unsupported";
           session.restore_audio = true;
           break;
         case action_t::restore_off:
@@ -225,6 +228,7 @@ namespace aurora::session_safety {
           session.lock_on_end = true;
           break;
         case action_t::lock_off:
+          if (!audio.host_controls) return "unsupported";
           session.lock_on_end = false;
           break;
         case action_t::finish:
@@ -268,7 +272,7 @@ namespace aurora::session_safety {
       auto session = std::move(session_);
       ++revision_;
       session->audio->finish(!final || session->restore_audio);
-      if (final && session->lock_on_end) {
+      if (final && session->audio->host_controls && session->lock_on_end) {
         static_cast<void>(platf::aurora_safety::lock_desktop());
       }
     }

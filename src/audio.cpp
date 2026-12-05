@@ -390,7 +390,8 @@ namespace audio {
       attached = !live_audio->_finished && !live_audio->_attached;
       if (attached) {
         live_audio->_attached = true;
-        if (ref->live_owner == live_audio.get() || (ref->captures == 1 && !ref->live_owner && !ref->restore_sink)) {
+        if (live_audio->host_controls &&
+            (ref->live_owner == live_audio.get() || (ref->captures == 1 && !ref->live_owner && !ref->restore_sink))) {
 #ifdef _WIN32
           if (!live_audio->_windows_route) {
             live_audio->_windows_route = detail::make_live_windows_route(*control, config::audio.sink);
@@ -440,7 +441,7 @@ namespace audio {
       const bool use_virtual = !virtual_sink.empty() && (!host_audio || physical.empty());
       const auto &sink = use_virtual ? virtual_sink : physical;
 #ifdef _WIN32
-      const bool managed_connection = static_cast<bool>(live_audio);
+      const bool managed_connection = live_audio && live_audio->host_controls;
 #else
       constexpr bool managed_connection = false;
 #endif
