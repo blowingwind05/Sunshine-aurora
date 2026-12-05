@@ -2846,8 +2846,7 @@ namespace stream {
 
 #ifdef AURORA_SUNSHINE_HOST
       session.safety = safety_sessions.attach(session.client_cert, session.safety_id,
-                                               !session.config.audio.flags[audio::config_t::HOST_AUDIO],
-                                               !aurora::host_service::active());
+                                               !session.config.audio.flags[audio::config_t::HOST_AUDIO]);
       session.safety_attached = true;
   #ifdef __APPLE__
       if (session.safety) {

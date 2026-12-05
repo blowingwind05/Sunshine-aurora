@@ -38,18 +38,21 @@ int main() {
   managed = true;
   desktop = Desktop::Ordinary;
   const auto ordinary = desktop_generation();
-  if (!ordinary || !desktop_allowed() || !same_desktop(ordinary, desktop_generation())) return EXIT_FAILURE;
+  if (!ordinary || !desktop_allowed() || !ordinary_desktop_allowed() || !same_desktop(ordinary, desktop_generation()))
+    return EXIT_FAILURE;
 
   desktop = Desktop::Locked;
   const auto locked = desktop_generation();
-  if (!locked || same_desktop(ordinary, locked) || !same_desktop(locked, desktop_generation())) {
+  if (!locked || ordinary_desktop_allowed() || same_desktop(ordinary, locked) ||
+      !same_desktop(locked, desktop_generation())) {
     std::fputs("The first locked observation must retire the ordinary desktop generation.\n", stderr);
     return EXIT_FAILURE;
   }
 
   desktop = Desktop::Ordinary;
   const auto unlocked = desktop_generation();
-  if (!unlocked || same_desktop(locked, unlocked) || same_desktop(ordinary, unlocked)) {
+  if (!unlocked || !ordinary_desktop_allowed() || same_desktop(locked, unlocked) ||
+      same_desktop(ordinary, unlocked)) {
     std::fputs("Unlock must retire the locked desktop generation without reviving the original one.\n", stderr);
     return EXIT_FAILURE;
   }

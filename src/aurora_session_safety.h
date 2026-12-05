@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "audio.h"
+#include "aurora_host_service.h"
 #include "platform/aurora_session_safety.h"
 
 namespace aurora::session_safety {
@@ -205,13 +206,15 @@ namespace aurora::session_safety {
                             (!streaming || !audio.initialized.load(std::memory_order_acquire));
       const bool mute_available = audio.host_controls && audio.available.load();
       const bool keep_muted_available = mute_available && audio.keep_muted_available();
-      const bool lock_available = audio.host_controls && platf::aurora_safety::lock_available();
+      const bool lock_available = audio.host_controls &&
+                                  (aurora::host_service::active() || platf::aurora_safety::lock_available());
       switch (request.action) {
         case action_t::status:
           break;
         case action_t::mute_on:
         case action_t::mute_off:
           if (!mute_available) return "unsupported";
+          if (!aurora::host_service::ordinary_desktop_allowed()) return "unavailable";
           session.mute_target = request.action == action_t::mute_on;
           audio.requested_muted.store(*session.mute_target);
           break;
@@ -244,7 +247,7 @@ namespace aurora::session_safety {
       const bool reporting_mute = request.action == action_t::status || request.action == action_t::mute_on
                                  || request.action == action_t::mute_off;
       const bool muted = audio.muted.load();
-      if (reporting_mute && !starting) {
+      if (reporting_mute && !starting && aurora::host_service::ordinary_desktop_allowed()) {
         if (mute_available && audio.requested_muted.load() != muted) {
           return "pending";
         }
@@ -272,7 +275,8 @@ namespace aurora::session_safety {
       auto session = std::move(session_);
       ++revision_;
       session->audio->finish(!final || session->restore_audio);
-      if (final && session->audio->host_controls && session->lock_on_end) {
+      if (final && session->audio->host_controls && session->lock_on_end &&
+          aurora::host_service::ordinary_desktop_allowed()) {
         static_cast<void>(platf::aurora_safety::lock_desktop());
       }
     }

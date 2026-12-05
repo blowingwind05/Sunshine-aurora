@@ -352,7 +352,7 @@ namespace audio {
         live_audio->_can_keep_muted.store(route->can_keep_muted());
         // Opening an audible stream does not override the user's existing
         // endpoint mute. Only an explicit unmute command does that.
-        if (!mute) {
+        if (!mute || !aurora::host_service::ordinary_desktop_allowed()) {
           live_audio->muted.store(route->muted());
           return true;
         }
@@ -504,7 +504,8 @@ namespace audio {
                                    && live_audio->_can_keep_muted.load()
 #endif
         );
-        if (requested != live_audio->muted.load() && (!exclusive || !open_live(requested, false))) {
+        if (requested != live_audio->muted.load() && aurora::host_service::ordinary_desktop_allowed() &&
+            (!exclusive || !open_live(requested, false))) {
           live_audio->reject(requested);
         }
       }

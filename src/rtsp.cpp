@@ -785,6 +785,8 @@ namespace rtsp_stream {
       }
       auto &slot = **_session_slots->begin();
       if (client_cert(slot) != cert) return aurora::session_display::result {aurora::session_display::status::denied};
+      if (!aurora::host_service::ordinary_desktop_allowed())
+        return aurora::session_display::result {aurora::session_display::status::not_ready};
   #if defined(_WIN32)
       const bool privacy = config::aurora_display_exclusive || config::aurora_privacy_screensaver ||
                            aurora_privacy_owned(slot) || aurora_displays_owned(slot);
@@ -797,7 +799,7 @@ namespace rtsp_stream {
         return aurora::session_display::result {aurora::session_display::status::busy};
       }
       auto result = aurora_display_command(slot, request, [&] {
-        return state(slot) == state_e::RUNNING && authorize();
+        return state(slot) == state_e::RUNNING && aurora::host_service::ordinary_desktop_allowed() && authorize();
       });
       if (privacy) {
         result.can_create = false;
@@ -821,7 +823,8 @@ namespace rtsp_stream {
         }
   #endif
         if (!aurora_display_exclusive(*slot)) continue;
-        if (aurora_display_failed(*slot) || !nvhttp::aurora_session_display_client_authorized(client_cert(*slot))) {
+        if (!nvhttp::aurora_session_display_client_authorized(client_cert(*slot)) ||
+            (aurora::host_service::ordinary_desktop_allowed() && aurora_display_failed(*slot))) {
           BOOST_LOG(warning) << "Aurora session display lost its target, switch confirmation or authorization; ending its stream";
           stream::session::stop(*slot);
         }
@@ -890,6 +893,8 @@ namespace rtsp_stream {
           _session_slots->size() != 1) return "unavailable";
       auto &slot = **_session_slots->begin();
       if (client_cert(slot) != cert || !aurora_privacy_can_control(slot)) return "unavailable";
+      // Service-side display controls are limited to the authorized ordinary desktop.
+      if (!aurora::host_service::ordinary_desktop_allowed()) return "unavailable";
       // An exited curtain worker can be started again on the next request without reconnecting.
       if (aurora_privacy_owned(slot) && !display_device::aurora_screensaver_active()) aurora_privacy_release(slot);
 

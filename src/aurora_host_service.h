@@ -81,6 +81,22 @@ namespace aurora::host_service {
     return !active() || desktop_generation() != 0;
   }
 
+  /** @brief Limit host settings to the authenticated console's ordinary desktop in service mode. */
+  inline bool ordinary_desktop_allowed() {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (!active()) return true;
+    bool ordinary = false;
+    desktop_access.observe([&] {
+      const auto desktop = auroraHostServiceDesktop();
+      ordinary = desktop == desktop_kind::Ordinary;
+      return desktop;
+    });
+    return ordinary;
+#else
+    return true;
+#endif
+  }
+
   /**
    * @brief Test admission between data production and consumption.
    * @param generation Generation under which the data was produced.

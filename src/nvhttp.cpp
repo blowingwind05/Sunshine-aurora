@@ -679,7 +679,7 @@ namespace nvhttp {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     const auto [display_switch, display_end] = args.equal_range("auroraDisplaySwitch");
-    launch_session->aurora_display_switch = !aurora::host_service::active() && identity && !identity->first.empty() &&
+    launch_session->aurora_display_switch = identity && !identity->first.empty() &&
       display_switch != display_end && std::next(display_switch) == display_end && display_switch->second == "1"sv;
 #endif
 
@@ -1466,7 +1466,7 @@ namespace nvhttp {
     if (!aurora::host_service::active()) tree.put("root.AuroraPower", 1);
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
-    if (!aurora::host_service::active()) tree.put("root.AuroraSessionPrivacy", 1);
+    tree.put("root.AuroraSessionPrivacy", 1);
 #endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
     tree.put("root.AuroraSessionPrivacyDisplayOff", 0);
@@ -2606,13 +2606,6 @@ namespace nvhttp {
         pair<SunshineHTTPS>(resp, req);
       });
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-      const auto display_request = [&https_server](resp_https_t response, req_https_t request) {
-        aurora_session_displays(https_server, response, request);
-      };
-      https_server.resource["^/aurora-session-displays$"]["POST"] = display_request;
-      https_server.resource["^/aurora-session-displays-v2$"]["POST"] = display_request;
-#endif
-#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       const auto appearance = [&https_server](resp_https_t response, req_https_t request) {
         aurora_privacy_appearance(https_server, response, request);
       };
@@ -2620,14 +2613,6 @@ namespace nvhttp {
       https_server.resource["^/aurora-privacy-appearance$"]["POST"] = appearance;
       // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
       https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
-#endif
-#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
-      https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
-        aurora_session_privacy(https_server, resp, req);
-      };
-      https_server.resource["^/aurora-session-privacy$"]["GET"] = [](resp_https_t resp, req_https_t) {
-        aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
-      };
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       https_server.resource["^/aurora-power$"]["POST"] = authorized(aurora_power);
@@ -2640,7 +2625,22 @@ namespace nvhttp {
       https_server.resource["^/aurora-wallpaper$"]["GET"] = authorized(aurora_wallpaper);
 #endif
     }
-    // These controls reuse the paired stream and affect only its encoder and audio samples in service mode.
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    const auto display_request = [&https_server](resp_https_t response, req_https_t request) {
+      aurora_session_displays(https_server, response, request);
+    };
+    https_server.resource["^/aurora-session-displays$"]["POST"] = display_request;
+    https_server.resource["^/aurora-session-displays-v2$"]["POST"] = display_request;
+#endif
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
+    https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
+      aurora_session_privacy(https_server, resp, req);
+    };
+    https_server.resource["^/aurora-session-privacy$"]["GET"] = [](resp_https_t resp, req_https_t) {
+      aurora_text_response(resp, SimpleWeb::StatusCode::client_error_method_not_allowed, "POST required", {{"Allow", "POST"}});
+    };
+#endif
+    // Session controls verify the paired playback owner before dispatching a command.
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     https_server.resource["^/aurora-video-bitrate-v2$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
       aurora_video_bitrate(https_server, resp, req);

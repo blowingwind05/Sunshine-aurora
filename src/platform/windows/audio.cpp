@@ -21,6 +21,7 @@
 // local includes
 #include "aurora_output_mute.h"
 #include "src/audio.h"
+#include "src/aurora_host_service.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -1665,6 +1666,7 @@ namespace audio::detail {
       }
 
       bool set_muted(bool requested) override {
+        if (!aurora::host_service::ordinary_desktop_allowed()) return false;
         const auto outputs = current_outputs();
         const auto [read, write] = mute_controls();
         const bool applied = mute_lease.apply(outputs, requested, read, write);
