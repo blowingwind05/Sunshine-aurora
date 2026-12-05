@@ -1917,7 +1917,6 @@ namespace video {
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-      bool first_frame_reopen = false;
       const auto capture_opened = first_frame_t::clock::now();
 #endif
 
@@ -1958,7 +1957,6 @@ namespace video {
         switch (first_frame.observe(frame_captured, capture_opened, first_frame_t::clock::now())) {
           case first_frame_t::action::reopen:
             BOOST_LOG(info) << "Aurora is reopening Windows capture after waiting for the first desktop sample";
-            first_frame_reopen = true;
             artificial_reinit = true;
             return false;
           case first_frame_t::action::stop:
@@ -1978,9 +1976,6 @@ namespace video {
       auto *cursor = &display_cursor;
 #endif
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, cursor);
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-      const bool silent_reopen = first_frame_reopen && status == platf::capture_e::ok;
-#endif
 
       if (artificial_reinit && status != platf::capture_e::error) {
         status = platf::capture_e::reinit;
@@ -1994,11 +1989,7 @@ namespace video {
       switch (status) {
         case platf::capture_e::reinit:
           {
-            if (service
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-                && !silent_reopen
-#endif
-            ) aurora::host_service::desktop_access.invalidate_capture();
+            if (service) aurora::host_service::desktop_access.invalidate_capture();
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -2804,8 +2795,14 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      const bool waiting_for_first_sample = !has_capture_sample;
+#else
+      constexpr bool waiting_for_first_sample = false;
+#endif
+      // Wait for a real initial sample instead of spinning while the IDR is pending.
+      // After startup, encode at a minimum rate for static content.
+      if (waiting_for_first_sample || !requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           if (service) {
             if (!aurora::host_service::same_desktop(img->service_generation, aurora::host_service::desktop_generation()) ||
