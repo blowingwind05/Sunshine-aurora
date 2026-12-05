@@ -2421,7 +2421,8 @@ namespace stream {
 #if defined(_WIN32)
       if (aurora::host_service::active()) {
         const auto desktop = aurora::session_display::current_service_capture_desktop();
-        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary || desktop.epoch != desktop_epoch) return false;
+        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary || desktop.epoch != desktop_epoch)
+          return session.display_control.capture.reject_before_capture(request);
       }
 #endif
       if (!session.display_control.capture.begin(request)) return false;

@@ -1792,6 +1792,17 @@ namespace video {
                aurora::host_service::same_desktop(desktop.epoch, aurora::host_service::desktop_generation());
       };
       if (!current()) return std::shared_ptr<platf::display_t> {};
+      if (desktop.kind == desktop_kind::Locked) {
+        const auto devices = display_device::enumerate_devices();
+        const auto primary = std::ranges::find_if(devices, [](const auto &device) {
+          return device.m_info && device.m_info->m_primary && !device.m_display_name.empty();
+        });
+        // Winlogon presents its sign-in controls on the active primary output.
+        if (primary != devices.end() && current()) {
+          auto candidate = platf::display(type, primary->m_display_name, config);
+          if (candidate && current()) return candidate;
+        }
+      }
       if (const auto name = windows_capture_name(exact)) {
         auto candidate = platf::display(type, *name, config);
         if (candidate && candidate->aurora_display_id == exact && current()) return candidate;
