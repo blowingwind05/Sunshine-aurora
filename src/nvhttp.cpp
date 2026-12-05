@@ -1689,8 +1689,16 @@ namespace nvhttp {
     // A worker can start between Default and Winlogon. Allow the first probe
     // to retry when the desktop returns, without negotiating invented capabilities.
     const auto deadline = std::chrono::steady_clock::now() + 2s;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    bool wake_pending = true;
+#endif
     do {
-      if (aurora::host_service::desktop_generation() && video::probe_encoders() == 0) return true;
+      if (aurora::host_service::desktop_generation()) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if (std::exchange(wake_pending, false)) display_device::aurora_request_capture_display_wake();
+#endif
+        if (video::probe_encoders() == 0) return true;
+      }
       if (std::chrono::steady_clock::now() >= deadline) break;
       std::this_thread::sleep_for(100ms);
     } while (std::chrono::steady_clock::now() < deadline);

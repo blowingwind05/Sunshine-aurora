@@ -1744,6 +1744,9 @@ namespace video {
     const auto device_type = encoder.platform_formats->dev_type;
     const bool service = aurora::host_service::active();
     std::shared_ptr<platf::display_t> disp;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    bool startup_wake_pending = true;
+#endif
     const auto open_service_capture = [&] {
       while (capture_ctx_queue->running()) {
         while (auto pending = capture_ctx_queue->pop(0ms)) {
@@ -1751,9 +1754,16 @@ namespace video {
         }
         std::erase_if(capture_ctxs, [](const auto &ctx) { return !ctx.images->running(); });
         if (capture_ctxs.empty()) return;
-        if (aurora::host_service::desktop_generation() && refresh_displays(device_type, display_names, display_p)) {
-          disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
-          if (disp) return;
+        if (aurora::host_service::desktop_generation()) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          // Do this once for the first capture. A later display change or
+          // capture recovery must not produce a new wake request.
+          if (std::exchange(startup_wake_pending, false)) display_device::aurora_request_capture_display_wake();
+#endif
+          if (refresh_displays(device_type, display_names, display_p)) {
+            disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
+            if (disp) return;
+          }
         }
         std::this_thread::sleep_for(200ms);
       }

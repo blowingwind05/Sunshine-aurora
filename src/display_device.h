@@ -61,6 +61,11 @@ namespace display_device {
    */
   [[nodiscard]] bool wake_display(const std::string &display_name, std::chrono::milliseconds timeout);
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Reset the Windows display idle timer before opening a capture output. */
+  void aurora_request_capture_display_wake();
+#endif
+
   /**
    * @brief Keep displays awake until the returned guard is destroyed.
    * @param reason Short human-readable reason for the power assertion.
