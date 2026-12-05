@@ -1663,8 +1663,21 @@ namespace stream {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       const bool real_display_idr = packet->is_idr() && packet->real_display_sample && packet->data_size() != 0;
       auto &display_capture = session->display_control.capture;
+      bool locked_display = false;
+#if defined(_WIN32)
+      if (service) {
+        const auto desktop = aurora::session_display::current_service_capture_desktop();
+        if (!aurora::host_service::same_desktop(generation, desktop.epoch)) continue;
+        locked_display = desktop.kind == aurora::host_service::desktop_kind::Locked;
+        if (opening_service_video && packet->display_generation && !real_display_idr) {
+          session->video.idr_events->raise(true);
+          continue;
+        }
+      }
+#endif
       if (session->display_switch_opt_in &&
-          !display_capture.video_allowed(packet->source_display_id, packet->display_generation, real_display_idr)) continue;
+          !display_capture.video_allowed(packet->source_display_id, packet->display_generation, real_display_idr,
+                                         generation, locked_display)) continue;
       bool display_frame_sent = true;
 #endif
       auto lowseq = session->video.lowseq;
@@ -1966,12 +1979,13 @@ namespace stream {
         session->video.lowseq = lowseq;
         if (service_frame_aborted || !service_media_allowed(*session, generation)) continue;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-        if (opening_service_video) {
-          if (!display_frame_sent) {
-            session->video.idr_events->raise(true);
-            continue;
-          }
-          session->service_video_generation.store(generation, std::memory_order_release);
+        if (display_frame_sent && !locked_display) {
+          // Publish the ordinary output before marking the desktop epoch ready.
+          session->display_source.store(packet->source_display_id, std::memory_order_release);
+        }
+        if (opening_service_video && !display_frame_sent) {
+          session->video.idr_events->raise(true);
+          continue;
         }
 #endif
 #ifdef AURORA_SUNSHINE_HOST
@@ -1987,9 +2001,15 @@ namespace stream {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
         if (display_frame_sent && packet->display_generation) {
           display_capture.video_sent(packet->source_display_id, packet->display_generation,
-            static_cast<std::uint32_t>(packet->frame_index()), real_display_idr);
+            static_cast<std::uint32_t>(packet->frame_index()), real_display_idr, generation);
         } else if (!display_frame_sent && packet->display_generation && real_display_idr) {
           session->video.idr_events->raise(true);
+        }
+#endif
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if (opening_service_video) {
+          // Input can use this epoch after the frame and any switch proof are recorded.
+          session->service_video_generation.store(generation, std::memory_order_release);
         }
 #endif
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
@@ -1999,10 +2019,6 @@ namespace stream {
           if (confirmed) {
             BOOST_LOG(debug) << "Aurora confirmed Mac capture source " << source;
           }
-        }
-#elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-        if (display_frame_sent) {
-          session->display_source.store(packet->source_display_id, std::memory_order_release);
         }
 #endif
       } catch (const std::exception &e) {
@@ -2396,12 +2412,19 @@ namespace stream {
     bool start_display_switch(session_t &session, const aurora::session_display::switch_request &request,
       const std::shared_ptr<const aurora::session_display::lease> &lease
 #if defined(_WIN32)
-      , std::shared_ptr<video::windows_display_encoding> prepared
+      , std::shared_ptr<video::windows_display_encoding> prepared, std::uint64_t desktop_epoch
 #endif
     ) {
       if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
       const std::lock_guard lock {session.display_guard_mutex};
-      if (state(session) != state_e::RUNNING || !session.display_control.capture.begin(request)) return false;
+      if (state(session) != state_e::RUNNING) return false;
+#if defined(_WIN32)
+      if (aurora::host_service::active()) {
+        const auto desktop = aurora::session_display::current_service_capture_desktop();
+        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary || desktop.epoch != desktop_epoch) return false;
+      }
+#endif
+      if (!session.display_control.capture.begin(request)) return false;
 #if defined(_WIN32)
       if ((lease && (lease->id() != request.id || !lease->ready())) ||
           !aurora::session_display::windows_capture_name(request.id)) return false;
@@ -2431,10 +2454,19 @@ namespace stream {
       if (state(session) != state_e::RUNNING) return false;
 #if defined(_WIN32)
       if (!session.owns_windows_capture) return false;
+      const bool service = aurora::host_service::active();
+      std::uint64_t desktop_epoch = 0;
+      if (service) {
+        const auto desktop = aurora::session_display::current_service_capture_desktop();
+        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary ||
+            !aurora::host_service::same_desktop(desktop.epoch, session.service_video_generation.load(std::memory_order_acquire))) return false;
+        desktop_epoch = desktop.epoch;
+      }
       return session.display_control.capture.presented(generation, frame, [&](auto id) {
         return aurora::session_display::windows_capture_target() == id &&
-               input::windows_display_viewport_ready(session.input, id, generation);
-      });
+               input::windows_display_viewport_ready(session.input, id, generation) &&
+               (!service || aurora::host_service::same_desktop(desktop_epoch, aurora::host_service::desktop_generation()));
+      }, desktop_epoch);
 #else
       if (!session.display_guard) return false;
       return session.display_control.capture.presented(generation, frame, [&](auto id) {
@@ -2452,6 +2484,15 @@ namespace stream {
         static_cast<unsigned>(video.framerate)};
       auto command = request;
 #if defined(_WIN32)
+      std::uint64_t desktop_epoch = 0;
+      if (aurora::host_service::active()) {
+        const auto desktop = displays::current_service_capture_desktop();
+        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary ||
+            !aurora::host_service::same_desktop(desktop.epoch, session.service_video_generation.load(std::memory_order_acquire))) {
+          return displays::result {displays::status::not_ready};
+        }
+        desktop_epoch = desktop.epoch;
+      }
       session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
       if (command.action == displays::operation::create && !command.mode.width) command.mode = mode;
       const auto &backend = displays::windows_backend();
@@ -2494,8 +2535,8 @@ namespace stream {
             return rejected;
           }
         }
-        auto start = [&session, pending, lease, prepared = std::move(prepared)]() mutable {
-          if (!start_display_switch(session, *pending, lease, std::move(prepared))) stop(session);
+        auto start = [&session, pending, lease, desktop_epoch, prepared = std::move(prepared)]() mutable {
+          if (!start_display_switch(session, *pending, lease, std::move(prepared), desktop_epoch)) stop(session);
         };
 #else
         auto start = [&session, pending, lease] {
@@ -2519,6 +2560,23 @@ namespace stream {
 
     bool aurora_display_failed(const session_t &session) {
 #if defined(_WIN32)
+      if (aurora::host_service::active()) {
+        const auto &capture = session.display_control.capture;
+        if (capture.snapshot().source_lost || capture.expired()) return true;
+        const auto desktop = aurora::session_display::current_service_capture_desktop();
+        if (desktop.kind == aurora::host_service::desktop_kind::Ordinary &&
+            aurora::host_service::same_desktop(desktop.epoch, session.service_video_generation.load(std::memory_order_acquire))) {
+          const auto exact = capture.owns_override() ? aurora::session_display::windows_capture_target() : 0;
+          if (exact && !aurora::session_display::windows_capture_name(exact)) {
+            // Retire the old capture and let the existing service recovery
+            // deadline bound the time spent reopening the same ordinary output.
+            aurora::host_service::desktop_access.invalidate_capture();
+            return false;
+          }
+          return session.display_control.lost_target();
+        }
+        return false;
+      }
       if (session.display_control.capture.owns_override()) {
         const auto exact = aurora::session_display::windows_capture_target();
         if (exact && !aurora::session_display::windows_capture_name(exact)) return true;

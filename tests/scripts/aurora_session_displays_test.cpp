@@ -167,6 +167,54 @@ namespace {
       "reject before capture without changing a previously confirmed exact viewport");
   }
 
+  /** @brief Keep a presented ordinary selection across a locked desktop, with epoch-scoped proofs. */
+  void check_service_display_handoff() {
+    constexpr std::uint64_t ordinary_epoch = 11;
+    constexpr std::uint64_t locked_epoch = 12;
+    constexpr std::uint64_t restored_epoch = 13;
+    constexpr display_id original = 10;
+    constexpr display_id selected = 20;
+    constexpr display_id fallback = 30;
+
+    capture_target capture;
+    capture.enable();
+    capture.set_inventory_source(original);
+    require(capture.submit(selected) == submit_result::pending, "queue an ordinary display selection");
+    const auto request = capture.take_pending();
+    require(request && capture.begin(*request) && capture.observe_source(selected, false), "start exact capture");
+    capture.video_sent(selected, request->generation, 42, true, ordinary_epoch);
+    require(capture.presented(request->generation, 42, [](display_id id) { return id == selected; }, ordinary_epoch),
+            "complete the original handoff in its own epoch");
+
+    require(capture.video_allowed(fallback, 0, true, locked_epoch, true) &&
+            !capture.video_allowed(selected, request->generation, true, locked_epoch, true) &&
+            !capture.video_allowed(fallback, 0, true, 0, true) &&
+            capture.snapshot().active == selected && !capture.snapshot().pending,
+            "only an admitted lock epoch can send a fallback, preserving the ordinary preference");
+    require(!capture.video_allowed(fallback, 0, true, restored_epoch) &&
+            capture.video_allowed(selected, request->generation, true, restored_epoch) &&
+            capture.viewport_generation(selected) == request->generation,
+            "ordinary recovery reuses the confirmed generation only on the exact output");
+
+    require(capture.submit(original) == submit_result::pending, "queue another selection after restoring the desktop");
+    const auto interrupted = capture.take_pending();
+    require(interrupted && capture.begin(*interrupted) && capture.observe_source(original, false), "begin another handoff");
+    capture.video_sent(original, interrupted->generation, 43, true, restored_epoch);
+    bool confirmed = false;
+    const auto check_viewport = [&](display_id) {
+      confirmed = true;
+      return true;
+    };
+    require(!capture.presented(interrupted->generation, 43, check_viewport, restored_epoch + 1) &&
+            !capture.presented(interrupted->generation, 43, check_viewport, restored_epoch + 2) && !confirmed,
+            "an interrupted switch cannot confirm on lock or after the next unlock");
+    require(!capture.video_allowed(original, interrupted->generation, true, restored_epoch + 2),
+            "a pending handoff with an earlier first frame cannot cross epochs");
+    capture.video_sent(original, interrupted->generation, 44, true, restored_epoch + 2);
+    require(!capture.presented(interrupted->generation, 44, check_viewport, restored_epoch),
+            "the new epoch cannot append frames to the earlier presentation proof");
+  }
+
   /** @brief Exercise the session cap, idempotent replay and confirmed lease removal. */
   void check_lease_capacity() {
     fake_backend driver;
@@ -231,6 +279,7 @@ int main() {
   check_create_requests();
   check_lease_capacity();
   check_encoder_preflight_rejection();
+  check_service_display_handoff();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};

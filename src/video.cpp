@@ -1693,10 +1693,11 @@ namespace video {
 #endif
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-  /** @brief Mark a real Windows sample with the exact selection and its generation. */
-  bool observe_windows_capture_source(encode_session_t &encoder, const platf::display_t &display, std::int64_t pts, void *channel_data) {
+  /** @brief Mark a real Windows sample with the exact selection on the ordinary desktop. */
+  bool observe_windows_capture_source(encode_session_t &encoder, const platf::display_t &display, std::int64_t pts,
+                                      void *channel_data, bool locked = false) {
     const auto target = aurora::session_display::windows_capture_target();
-    if (!target) {
+    if (!target || locked) {
       encoder.display_source.observe(display.aurora_display_id, pts, true);
       return true;
     }
@@ -1774,6 +1775,40 @@ namespace video {
       return !capture_ctxs.empty();
     };
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    const auto open_service_selection = [&](const aurora::session_display::service_capture_desktop &desktop, std::uint32_t exact) {
+      using aurora::host_service::desktop_kind;
+      using namespace aurora::session_display;
+
+      auto type = device_type;
+      if (desktop.kind == desktop_kind::Ordinary) {
+        const auto lock = windows_display_plan.lock();
+        const auto &plan = *windows_display_plan;
+        if (plan && plan->target == exact) type = plan->encoder->platform_formats->dev_type;
+      }
+      const auto &config = capture_ctxs.front().config;
+      const auto current = [&] {
+        return windows_capture_target() == exact &&
+               aurora::host_service::same_desktop(desktop.epoch, aurora::host_service::desktop_generation());
+      };
+      if (!current()) return std::shared_ptr<platf::display_t> {};
+      if (const auto name = windows_capture_name(exact)) {
+        auto candidate = platf::display(type, *name, config);
+        if (candidate && candidate->aurora_display_id == exact && current()) return candidate;
+      }
+      // An ordinary desktop must reopen the selected output. Only a confirmed
+      // locked desktop may use an enumerated, capturable fallback.
+      if (desktop.kind == desktop_kind::Locked && current()) {
+        for (const auto &name : platf::display_names(type)) {
+          if (!current()) break;
+          auto candidate = platf::display(type, name, config);
+          if (candidate && current()) return candidate;
+        }
+      }
+      return std::shared_ptr<platf::display_t> {};
+    };
+#endif
+
     const auto open_capture = [&] {
       while (capture_ctx_queue->running() && collect_capture_contexts()) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -1788,6 +1823,13 @@ namespace video {
           // its desktop becomes available, independent of later capture retries.
           if (service && std::exchange(startup_wake_pending, false)) display_device::aurora_request_capture_display_wake();
           const bool require_fresh = first_frame.waiting();
+          if (const auto exact = aurora::session_display::windows_capture_target(); service && exact) {
+            const auto desktop = aurora::session_display::current_service_capture_desktop();
+            if (desktop.epoch) {
+              disp = open_service_selection(desktop, exact);
+              if (disp) return;
+            }
+          } else
 #else
           const bool require_fresh = false;
 #endif
@@ -1944,8 +1986,14 @@ namespace video {
         }
 
         if (switch_display_event->peek()) {
-          if (exact_capture_changed(*disp) ||
-              !std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); })) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          const bool locked_selection = service && aurora::session_display::windows_capture_target() &&
+            aurora::session_display::current_service_capture_desktop().kind == aurora::host_service::desktop_kind::Locked;
+#else
+          constexpr bool locked_selection = false;
+#endif
+          if (!locked_selection && (exact_capture_changed(*disp) ||
+              !std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); }))) {
             artificial_reinit = true;
             return false;
           }
@@ -2804,8 +2852,16 @@ namespace video {
       // After startup, encode at a minimum rate for static content.
       if (waiting_for_first_sample || !requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
+          [[maybe_unused]] bool locked = false;
           if (service) {
-            if (!aurora::host_service::same_desktop(img->service_generation, aurora::host_service::desktop_generation()) ||
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+            const auto desktop = aurora::session_display::current_service_capture_desktop();
+            const auto current_epoch = desktop.epoch;
+            locked = desktop.kind == aurora::host_service::desktop_kind::Locked;
+#else
+            const auto current_epoch = aurora::host_service::desktop_generation();
+#endif
+            if (!aurora::host_service::same_desktop(img->service_generation, current_epoch) ||
                 (service_generation && service_generation != img->service_generation)) {
               break;
             }
@@ -2823,7 +2879,7 @@ namespace video {
             return false;
           }
 #elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          if (!observe_windows_capture_source(*session, *disp, frame_nr, channel_data)) {
+          if (!observe_windows_capture_source(*session, *disp, frame_nr, channel_data, locked)) {
             shutdown_event->raise(true);
             return false;
           }
@@ -2938,7 +2994,10 @@ namespace video {
     if (channel_data && display->aurora_display_id) {
       auto &session = *static_cast<stream::session_t *>(channel_data);
       port.aurora_display_id = display->aurora_display_id;
-      port.aurora_display_generation = stream::session::aurora_display_capture(session).viewport_generation(port.aurora_display_id);
+      if (!aurora::host_service::active() ||
+          aurora::session_display::current_service_capture_desktop().kind == aurora::host_service::desktop_kind::Ordinary) {
+        port.aurora_display_generation = stream::session::aurora_display_capture(session).viewport_generation(port.aurora_display_id);
+      }
       port.aurora_monitor = display->aurora_monitor;
       port.aurora_monitor_width = display->width;
       port.aurora_monitor_height = display->height;
@@ -3343,7 +3402,8 @@ namespace video {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       std::shared_ptr<const encoder_t> verified_encoder;
       const bool service = aurora::host_service::active();
-      if (!service) {
+      if (!service ||
+          aurora::session_display::current_service_capture_desktop().kind == aurora::host_service::desktop_kind::Ordinary) {
         std::uint32_t target;
         bool expected_hdr = false;
         {
@@ -3591,6 +3651,10 @@ namespace video {
 
   std::shared_ptr<windows_display_encoding> prepare_windows_display_encoding(config_t config, std::uint32_t previous,
                                                                            std::uint32_t target) {
+    const bool service = aurora::host_service::active();
+    const auto desktop = service ? aurora::session_display::current_service_capture_desktop()
+                                 : aurora::session_display::service_capture_desktop {};
+    if (service && desktop.kind != aurora::host_service::desktop_kind::Ordinary) return {};
     auto ref = capture_thread_async.ref();
     if (!ref || ref->reinit_event.peek()) return {};
     std::shared_ptr<platf::display_t> current;
@@ -3613,9 +3677,14 @@ namespace video {
 
     const auto name = aurora::session_display::windows_capture_name(target);
     if (!name) return {};
+    const auto current_desktop = [&] {
+      return !service || aurora::host_service::same_desktop(desktop.epoch, aurora::host_service::desktop_generation());
+    };
     const auto open = [&](platf::mem_type_e type) -> std::shared_ptr<platf::display_t> {
+      if (!current_desktop()) return {};
       auto display = platf::display(type, *name, config);
-      if (!display || display->aurora_display_id != target || was_hdr != (config.dynamicRange && display->is_hdr())) return {};
+      if (!display || display->aurora_display_id != target ||
+          was_hdr != (config.dynamicRange && display->is_hdr()) || !current_desktop()) return {};
       return display;
     };
     const auto verify = [&](const encoder_t &candidate, const std::shared_ptr<platf::display_t> &display)
@@ -3658,6 +3727,8 @@ namespace video {
     auto ref = capture_thread_async.ref();
     if (!ref || (prepared && prepared->target != target)) return false;
     const auto lock = ref->windows_display_plan.lock();
+    // A service capture must open a fresh DDA object in the admitted epoch.
+    if (prepared && aurora::host_service::active()) prepared->display.reset();
     *ref->windows_display_plan = std::move(prepared);
     aurora::session_display::set_windows_capture_target(target);
     return true;

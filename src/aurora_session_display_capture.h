@@ -13,7 +13,29 @@
 #include <mutex>
 #include <optional>
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  #include "aurora_host_service.h"
+#endif
+
 namespace aurora::session_display {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief A desktop kind and epoch from the same service admission sample. */
+  struct service_capture_desktop {
+    host_service::desktop_kind kind = host_service::desktop_kind::Denied;
+    std::uint64_t epoch = 0;
+  };
+
+  /** @brief Sample the existing Windows service policy for capture routing. */
+  inline service_capture_desktop current_service_capture_desktop() {
+    service_capture_desktop desktop;
+    desktop.epoch = host_service::desktop_access.observe([&] {
+      desktop.kind = auroraHostServiceDesktop();
+      return desktop.kind;
+    });
+    return desktop;
+  }
+#endif
+
   using display_id = std::uint32_t;  ///< Exact display identity reported by a platform backend. Zero is reserved.
 
   /** @brief A request may be acknowledged only by its assigned generation and exact target. */
@@ -196,32 +218,38 @@ namespace aurora::session_display {
     }
 
     /** @brief Reject stale or dummy video as the capture worker and sender cross the generation boundary. */
-    bool video_allowed(display_id id, std::uint32_t generation, bool real_idr) const {
+    bool video_allowed(display_id id, std::uint32_t generation, bool real_idr,
+                       std::uint64_t desktop_epoch = 0, bool locked = false) const {
       const std::lock_guard lock {mutex};
       if (state.source_lost) return false;
+      // Lock-screen video never participates in the ordinary display handoff.
+      if (locked) return desktop_epoch && !generation;
       if (state.pending && switching) {
-        return target_observed && id == state.pending->id && generation == state.pending->generation && (state.first_frame || real_idr);
+        return target_observed && id == state.pending->id && generation == state.pending->generation &&
+               (state.first_frame ? first_frame_epoch == desktop_epoch : real_idr);
       }
       return active_generation == 0 || (generation == active_generation && id == state.active);
     }
 
     /** @brief Publish the first frame and record exact frame membership only after all frame datagrams were sent. */
-    void video_sent(display_id id, std::uint32_t generation, std::uint32_t frame, bool real_idr) {
+    void video_sent(display_id id, std::uint32_t generation, std::uint32_t frame, bool real_idr, std::uint64_t desktop_epoch = 0) {
       const std::lock_guard lock {mutex};
       if (!switching || !target_observed || !state.pending || state.pending->id != id || state.pending->generation != generation ||
           std::chrono::steady_clock::now() >= deadline) return;
       if (!state.first_frame) {
         if (!real_idr) return;
         state.first_frame = frame;
+        first_frame_epoch = desktop_epoch;
       }
-      sent_frames[next_frame++ % sent_frames.size()] = frame;
+      if (first_frame_epoch == desktop_epoch) sent_frames[next_frame++ % sent_frames.size()] = frame;
     }
 
     /** @brief Validate an encrypted presentation barrier before reopening the exact target's input. */
-    bool presented(std::uint32_t generation, std::uint32_t frame, const std::function<bool(display_id)> &enable_input) {
+    bool presented(std::uint32_t generation, std::uint32_t frame, const std::function<bool(display_id)> &enable_input,
+                   std::uint64_t desktop_epoch = 0) {
       const std::lock_guard lock {mutex};
       if (!generation || !switching || state.source_lost || !state.pending || state.pending->generation != generation ||
-          !state.first_frame || std::chrono::steady_clock::now() >= deadline) return false;
+          !state.first_frame || first_frame_epoch != desktop_epoch || std::chrono::steady_clock::now() >= deadline) return false;
       const auto end = sent_frames.begin() + std::min(next_frame, sent_frames.size());
       if (std::find(sent_frames.begin(), end, frame) == end || !enable_input(state.pending->id)) return false;
       state.active = source = state.pending->id;
@@ -284,6 +312,7 @@ namespace aurora::session_display {
     std::chrono::steady_clock::time_point deadline {};
     std::uint32_t generation = 0;
     std::uint32_t active_generation = 0;
+    std::uint64_t first_frame_epoch = 0;  ///< Desktop epoch of the pending handoff's first sent frame.
     std::array<std::uint32_t, 4096> sent_frames {};  ///< Bounds membership even across the RTP frame-number wrap.
     std::size_t next_frame = 0;
     bool taken = false;
