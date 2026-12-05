@@ -5,6 +5,7 @@
 // standard includes
 #include <cmath>
 #include <thread>
+#include <utility>
 
 // platform includes
 #include <initguid.h>
@@ -304,9 +305,16 @@ namespace platf::dxgi {
     // capture, best case is that capture stops until it powers back on. However,
     // worst case it will trigger us to reinit DD, waking the display back up in
     // a neverending cycle of waking and sleeping the display of an idle machine.
-    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-    auto clear_display_required = util::fail_guard([]() {
-      SetThreadExecutionState(ES_CONTINUOUS);
+#ifdef AURORA_SUNSHINE_HOST
+    // The caller already requested its one-shot wake. Hold power only after
+    // capture has pixels, and only if privacy allows it at that point.
+    bool first_sample = true;
+    bool display_required = false;
+#else
+    const bool display_required = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED) != 0;
+#endif
+    auto clear_display_required = util::fail_guard([&display_required]() {
+      if (display_required) SetThreadExecutionState(ES_CONTINUOUS);
     });
 
     sleep_overshoot_logger.reset();
@@ -387,30 +395,27 @@ namespace platf::dxgi {
         }
       }
 
-      switch (status) {
-        case platf::capture_e::reinit:
-        case platf::capture_e::error:
-        case platf::capture_e::interrupted:
-          return status;
-        case platf::capture_e::timeout:
-          if (!push_captured_image_cb(std::move(img_out), false)) {
-            return capture_e::ok;
-          }
-          break;
-        case platf::capture_e::ok:
-          if (!push_captured_image_cb(std::move(img_out), true)) {
-            return capture_e::ok;
-          }
-          break;
-        default:
-          BOOST_LOG(error) << "Unrecognized capture status ["sv << (int) status << ']';
-          return status;
-      }
-
-      status = release_snapshot();
-      if (status != platf::capture_e::ok) {
+      if (status != capture_e::ok && status != capture_e::timeout) {
         return status;
       }
+
+      bool frame_captured = status == capture_e::ok;
+#ifdef AURORA_SUNSHINE_HOST
+      // DDA can succeed with a cursor update and synthesize a black image
+      // before it has received a desktop texture. WGC supplies actual pixels.
+      frame_captured = frame_captured && img_out && capture_format != DXGI_FORMAT_UNKNOWN;
+#endif
+      const bool keep_capturing = push_captured_image_cb(std::move(img_out), frame_captured);
+      status = release_snapshot();
+      if (status != capture_e::ok) {
+        return status;
+      }
+      if (!keep_capturing) return capture_e::ok;
+#ifdef AURORA_SUNSHINE_HOST
+      if (frame_captured && std::exchange(first_sample, false)) {
+        display_required = display_device::aurora_hold_capture_display_awake();
+      }
+#endif
     }
 
     return capture_e::ok;
@@ -561,8 +566,8 @@ namespace platf::dxgi {
         for (int y = 0; adapter_tmp->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
           dxgi::output_t output_tmp {output_p};
 
-          DXGI_OUTPUT_DESC desc;
-          output_tmp->GetDesc(&desc);
+          DXGI_OUTPUT_DESC desc {};
+          if (FAILED(output_tmp->GetDesc(&desc))) continue;
 
           if (!output_name.empty() && desc.DeviceName != output_name) {
             continue;
@@ -608,11 +613,17 @@ namespace platf::dxgi {
         break;
       }
 
+#ifdef AURORA_SUNSHINE_HOST
+      // Aurora retries by opening a fresh factory. A backend or probe must
+      // never issue its own wake when it cannot find the selected output.
+      break;
+#else
       // If we made it here without finding an output, try to power on the display and retry.
       if (tries == 0) {
         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
         Sleep(500);
       }
+#endif
     }
 
     if (!output) {
@@ -1156,8 +1167,8 @@ namespace platf {
       for (int y = 0; adapter->EnumOutputs(y, &output_p) != DXGI_ERROR_NOT_FOUND; ++y) {
         dxgi::output_t output {output_p};
 
-        DXGI_OUTPUT_DESC desc;
-        output->GetDesc(&desc);
+        DXGI_OUTPUT_DESC desc {};
+        if (FAILED(output->GetDesc(&desc))) continue;
 
         auto device_name = utf_utils::to_utf8(desc.DeviceName);
 

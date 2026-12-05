@@ -1557,9 +1557,10 @@ namespace video {
    * @param display_names The list of display names to repopulate.
    * @param current_display_index The current display index or -1 if not yet known.
    * @param keep_current Require the previous output when reinitializing a managed capture.
+   * @param require_fresh Require a currently capturable output during Aurora Windows startup.
    * @return True when capture may continue with the selected output.
    */
-  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, bool keep_current = false) {
+  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index, bool keep_current = false, [[maybe_unused]] bool require_fresh = false) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     // A requested output must resolve by identity. The legacy display index
     // can silently start capturing another monitor when topology changes.
@@ -1583,6 +1584,19 @@ namespace video {
     // Refresh the display names
     auto old_display_names = std::move(display_names);
     display_names = platf::display_names(dev_type);
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (require_fresh) {
+      if (display_names.empty()) return false;
+      if (!config::video.output_name.empty()) {
+        if (output_name.empty()) return false;
+        const auto selected = std::ranges::find(display_names, output_name);
+        if (selected == display_names.end()) return false;
+        current_display_index = static_cast<int>(selected - display_names.begin());
+        return true;
+      }
+    }
+#endif
 
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
     if (keep_current && platf::aurora_capture_target_active()) {
@@ -1746,32 +1760,50 @@ namespace video {
     std::shared_ptr<platf::display_t> disp;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     bool startup_wake_pending = true;
+    using first_frame_t = display_device::aurora_first_frame_recovery;
+    first_frame_t first_frame {first_frame_t::clock::now(), service};
+    constexpr bool retry_startup = true;
+#else
+    const bool retry_startup = service;
 #endif
-    const auto open_service_capture = [&] {
-      while (capture_ctx_queue->running()) {
-        while (auto pending = capture_ctx_queue->pop(0ms)) {
-          capture_ctxs.emplace_back(std::move(*pending));
-        }
-        std::erase_if(capture_ctxs, [](const auto &ctx) { return !ctx.images->running(); });
-        if (capture_ctxs.empty()) return;
-        if (aurora::host_service::desktop_generation()) {
+    const auto collect_capture_contexts = [&] {
+      while (auto pending = capture_ctx_queue->pop(0ms)) {
+        capture_ctxs.emplace_back(std::move(*pending));
+      }
+      std::erase_if(capture_ctxs, [](const auto &ctx) { return !ctx.images->running(); });
+      return !capture_ctxs.empty();
+    };
+
+    const auto open_capture = [&] {
+      while (capture_ctx_queue->running() && collect_capture_contexts()) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          // Do this once for the first capture. A later display change or
-          // capture recovery must not produce a new wake request.
-          if (std::exchange(startup_wake_pending, false)) display_device::aurora_request_capture_display_wake();
+        if (first_frame.expired(first_frame_t::clock::now())) {
+          BOOST_LOG(warning) << "Aurora timed out opening the Windows capture output";
+          return;
+        }
 #endif
-          if (refresh_displays(device_type, display_names, display_p)) {
+        if (!service || aurora::host_service::desktop_generation()) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          // Ordinary launch already requested wake. Service needs one when
+          // its desktop becomes available, independent of later capture retries.
+          if (service && std::exchange(startup_wake_pending, false)) display_device::aurora_request_capture_display_wake();
+          const bool require_fresh = first_frame.waiting();
+#else
+          const bool require_fresh = false;
+#endif
+          if (refresh_displays(device_type, display_names, display_p, false, require_fresh)) {
             disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
-            if (disp) return;
+            if (disp && !exact_capture_changed(*disp)) return;
+            disp.reset();
           }
         }
         std::this_thread::sleep_for(200ms);
       }
     };
 
-    if (service) {
-      reinit_event.raise(true);
-      open_service_capture();
+    if (service) reinit_event.raise(true);
+    if (retry_startup) {
+      open_capture();
     } else if (refresh_displays(device_type, display_names, display_p)) {
       disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
     }
@@ -1884,6 +1916,10 @@ namespace video {
 
     while (capture_ctx_queue->running()) {
       bool artificial_reinit = false;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      bool first_frame_reopen = false;
+      const auto capture_opened = first_frame_t::clock::now();
+#endif
 
       auto push_captured_image_callback = [&](std::shared_ptr<platf::img_t> &&img, bool frame_captured) -> bool {
         KITTY_WHILE_LOOP(auto capture_ctx = std::begin(capture_ctxs), capture_ctx != std::end(capture_ctxs), {
@@ -1917,6 +1953,21 @@ namespace video {
           switch_display_event->pop(0ms);
         }
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        if (capture_ctxs.empty()) return false;
+        switch (first_frame.observe(frame_captured, capture_opened, first_frame_t::clock::now())) {
+          case first_frame_t::action::reopen:
+            BOOST_LOG(info) << "Aurora is reopening Windows capture after waiting for the first desktop sample";
+            first_frame_reopen = true;
+            artificial_reinit = true;
+            return false;
+          case first_frame_t::action::stop:
+            BOOST_LOG(warning) << "Aurora timed out waiting for the first Windows desktop sample";
+            return false;
+          case first_frame_t::action::keep_capturing:
+            break;
+        }
+#endif
         return true;
       };
 
@@ -1927,6 +1978,9 @@ namespace video {
       auto *cursor = &display_cursor;
 #endif
       auto status = disp->capture(push_captured_image_callback, pull_free_image_callback, cursor);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      const bool silent_reopen = first_frame_reopen && status == platf::capture_e::ok;
+#endif
 
       if (artificial_reinit && status != platf::capture_e::error) {
         status = platf::capture_e::reinit;
@@ -1940,7 +1994,11 @@ namespace video {
       switch (status) {
         case platf::capture_e::reinit:
           {
-            if (service) aurora::host_service::desktop_access.invalidate_capture();
+            if (service
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+                && !silent_reopen
+#endif
+            ) aurora::host_service::desktop_access.invalidate_capture();
             reinit_event.raise(true);
 
             // Some classes of images contain references to the display --> display won't delete unless img is deleted
@@ -1973,7 +2031,7 @@ namespace video {
 
             if (service) {
               disp.reset();
-              open_service_capture();
+              open_capture();
               if (!disp) return;
               display_wp = disp;
               reinit_event.reset();
@@ -1988,6 +2046,12 @@ namespace video {
               // Refresh display names since a display removal might have caused the reinitialization
               auto capture_type = encoder.platform_formats->dev_type;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+              if (!collect_capture_contexts()) return;
+              if (first_frame.expired(first_frame_t::clock::now())) {
+                BOOST_LOG(warning) << "Aurora timed out reopening the Windows capture output";
+                return;
+              }
+              const bool require_fresh = first_frame.waiting();
               {
                 const auto lock = windows_display_plan.lock();
                 const auto &plan = *windows_display_plan;
@@ -1997,10 +2061,14 @@ namespace video {
                 }
               }
               if (disp) break;
+#else
+              const bool require_fresh = false;
 #endif
               const bool fixed = std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); });
-              if (!refresh_displays(capture_type, display_names, display_p, fixed)) {
-                return;
+              if (!refresh_displays(capture_type, display_names, display_p, fixed, require_fresh)) {
+                if (!require_fresh) return;
+                std::this_thread::sleep_for(200ms);
+                continue;
               }
 
               // Process any pending display switch with the new list of displays
@@ -2702,6 +2770,7 @@ namespace video {
     }
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    bool has_capture_sample = false;
     auto *live_encoder = bitrate ? dynamic_cast<nvenc_encode_session_t *>(session.get()) : nullptr;
     if (bitrate) {
       bitrate->attach(live_encoder ? live_encoder->live_bitrate_kbps() : 0);
@@ -2761,6 +2830,8 @@ namespace video {
             shutdown_event->raise(true);
             return false;
           }
+          if (!has_capture_sample) session->request_idr_frame();
+          has_capture_sample = true;
 #endif
         } else if (!images->running()) {
           break;
@@ -2770,18 +2841,21 @@ namespace video {
       // Break out of the encoding loop if any of the following are true:
       // a) The stream is ending
       // b) Sunshine is quitting
-      // c) The capture side is waiting to reinit and we've encoded at least one frame
+      // c) Capture needs the encoder to release its display for reinitialization
       //
-      // Before the first captured frame, unmanaged streams may send a dummy frame on reinit.
-      // Managed display sessions release the old display without sending its placeholder.
-      //
-      // Ensure that this check occurs as close as possible to the encode call to prevent packets
-      // in flight after encoder teardown.
-      if (shutdown_event->peek() || !images->running() ||
-          (reinit_event.peek() && (service || frame_nr > 1 || holds_capture_display(config)))) {
+      // Release Windows capture promptly for a first-frame retry. Elsewhere,
+      // unmanaged streams may send an initial placeholder before releasing it.
+      const bool restart_capture = reinit_event.peek()
+#if !defined(_WIN32) || !defined(AURORA_SUNSHINE_HOST)
+        && (service || frame_nr > 1 || holds_capture_display(config))
+#endif
+        ;
+      if (shutdown_event->peek() || !images->running() || restart_capture) {
         break;
       }
-#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (!has_capture_sample) continue;
+#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
       if (config.aurora_session_display_fixed && !session->display_source.for_packet(frame_nr)) {
         continue;
       }

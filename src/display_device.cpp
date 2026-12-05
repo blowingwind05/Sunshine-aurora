@@ -66,6 +66,10 @@ namespace display_device {
       std::unique_ptr<RetryScheduler<SettingsManagerInterface>> sm_instance {nullptr};
     } DD_DATA;
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    std::atomic<bool> aurora_display_off_active = false;  ///< Suppress power requests until privacy topology is reverted.
+#endif
+
     /**
      * @brief Helper class for capturing audio context when the API demands it.
      *
@@ -729,7 +733,10 @@ namespace display_device {
 
       DD_DATA.sm_instance->schedule([try_once = (option == revert_option_e::try_once), tried_out_devices = StringSet {}](auto &settings_iface, auto &stop_token) mutable {
         if (try_once) {
-          std::ignore = settings_iface.revertSettings();
+          [[maybe_unused]] const auto result = settings_iface.revertSettings();
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          if (result == SettingsManagerInterface::RevertResult::Ok) aurora_display_off_active = false;
+#endif
           stop_token.requestStop();
           return;
         }
@@ -757,6 +764,9 @@ namespace display_device {
 
         using enum SettingsManagerInterface::RevertResult;
         if (const auto result {settings_iface.revertSettings()}; result == Ok) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+          aurora_display_off_active = false;
+#endif
           stop_token.requestStop();
           return;
         } else if (result == ApiTemporarilyUnavailable) {
@@ -825,21 +835,6 @@ namespace display_device {
 
     return display_power->wakeDisplay(display_name, timeout);
   }
-
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-  bool aurora_request_capture_display_wake() {
-    if (config::aurora_display_exclusive || config::aurora_privacy_screensaver) return false;
-
-    // A one-shot request also works before DXGI enumerates an active output.
-    // The capture itself owns any longer-lived display power requirement.
-    if (SetThreadExecutionState(ES_DISPLAY_REQUIRED)) {
-      BOOST_LOG(info) << "Aurora requested display wake before opening Windows capture";
-      return true;
-    }
-    BOOST_LOG(warning) << "Aurora could not request display wake before opening Windows capture";
-    return false;
-  }
-#endif
 
   std::unique_ptr<DisplayPowerGuardInterface> keep_display_awake(const std::string &reason) {
     const auto display_power {make_display_power()};
@@ -1019,7 +1014,10 @@ namespace display_device {
     std::lock_guard lock {DD_DATA.mutex};
     if (!DD_DATA.sm_instance) return false;
     const auto result = DD_DATA.sm_instance->execute([](auto &settings) { return settings.revertSettings(); });
-    if (result == SettingsManagerInterface::RevertResult::Ok) return true;
+    if (result == SettingsManagerInterface::RevertResult::Ok) {
+      aurora_display_off_active = false;
+      return true;
+    }
     revert_configuration_unlocked(revert_option_e::try_indefinitely);
     return false;
   }
@@ -1048,7 +1046,10 @@ namespace display_device {
     {
       std::lock_guard lock {DD_DATA.mutex};
       if (!DD_DATA.sm_instance) return {};
-      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings) { return settings.applySettings(*config); });
+      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings) {
+        aurora_display_off_active = true;
+        return settings.applySettings(*config);
+      });
       applied = result == SettingsManagerInterface::ApplyResult::Ok;
     }
     if (applied && aurora_only_display_active(config->m_device_id, config->m_resolution)) return config->m_device_id;
@@ -1286,6 +1287,32 @@ namespace display_device {
   bool aurora_screensaver_supported() {
     static const bool supported_os = curtain_os_supported();
     return supported_os && curtain_dwm_ready() && (config::video.capture.empty() || config::video.capture == "wgc");
+  }
+
+  /** @brief Apply a Windows capture power request only outside privacy modes. */
+  static bool request_capture_display_power(EXECUTION_STATE flags) {
+    const std::scoped_lock lock {DD_DATA.mutex, curtain.mutex};
+    if (config::aurora_display_exclusive || config::aurora_privacy_screensaver ||
+        aurora_display_off_active || curtain.sessions) {
+      return false;
+    }
+
+    if (SetThreadExecutionState(flags)) {
+      if (!(flags & ES_CONTINUOUS)) {
+        BOOST_LOG(info) << "Aurora requested display wake before opening Windows capture";
+      }
+      return true;
+    }
+    BOOST_LOG(warning) << "Aurora could not request display power for Windows capture";
+    return false;
+  }
+
+  bool aurora_request_capture_display_wake() {
+    return request_capture_display_power(ES_DISPLAY_REQUIRED);
+  }
+
+  bool aurora_hold_capture_display_awake() {
+    return request_capture_display_power(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
   }
 
   bool aurora_screensaver_active() {

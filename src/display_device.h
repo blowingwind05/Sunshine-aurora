@@ -64,6 +64,46 @@ namespace display_device {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Request a one-time wake before opening a capture output, respecting privacy modes. */
   bool aurora_request_capture_display_wake();
+
+  /** @brief Hold the display power requirement on the capture thread, if permitted by privacy. */
+  bool aurora_hold_capture_display_awake();
+
+  /** @brief Bound Windows capture setup and allow one reopen if an open capture produces no pixels. */
+  class aurora_first_frame_recovery {
+  public:
+    using clock = std::chrono::steady_clock;  ///< Monotonic timer for capture recovery.
+    enum class action {
+      keep_capturing,  ///< Wait for a sample or keep streaming.
+      reopen,  ///< Discard the stalled capture and enumerate/open again.
+      stop,  ///< The ordinary stream used up its startup window.
+    };
+
+    /** @brief Service streams already have a control-thread recovery deadline. */
+    aurora_first_frame_recovery(clock::time_point started, bool service):
+        deadline {service ? clock::time_point::max() : started + std::chrono::seconds(5)} {}
+
+    /** @brief Whether any real desktop sample has arrived in this capture worker. */
+    [[nodiscard]] bool waiting() const { return pending; }
+
+    /** @brief Whether startup can still retry output discovery or opening. */
+    [[nodiscard]] bool expired(clock::time_point now) const { return pending && now >= deadline; }
+
+    /** @brief Process an acquisition result and reopen once after 1.5 seconds without desktop pixels. */
+    action observe(bool captured, clock::time_point opened, clock::time_point now) {
+      if (captured) pending = false;
+      if (expired(now)) return action::stop;
+      if (pending && !reopened && now - opened >= std::chrono::milliseconds(1500)) {
+        reopened = true;
+        return action::reopen;
+      }
+      return action::keep_capturing;
+    }
+
+  private:
+    const clock::time_point deadline;  ///< Ordinary startup deadline.
+    bool pending = true;  ///< Cleared after the first desktop sample.
+    bool reopened = false;  ///< Limits the extra reopen for silent capture to one per worker.
+  };
 #endif
 
   /**
