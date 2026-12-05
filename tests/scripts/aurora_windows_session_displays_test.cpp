@@ -190,6 +190,41 @@ namespace {
     CHECK(again && again->id() != leased_id && f.platform.capture_id(R"(\\.\DISPLAY5)") == again->id());
   }
 
+  /** @brief A temporary shared source must not take over a selected physical output's ID. */
+  void exact_capture_after_topology_transition() {
+    fixture f;
+    const auto secondary = f.platform.capture_id(R"(\\.\DISPLAY2)");
+    const auto virtual_output = f.platform.capture_id(R"(\\.\DISPLAY3)");
+    CHECK(secondary && virtual_output);
+
+    const auto extended = f.api->active;
+    auto &primary_path = f.api->active.m_paths[0];
+    auto &secondary_path = f.api->active.m_paths[1];
+    secondary_path.sourceInfo = primary_path.sourceInfo;
+    // Put the selected target first to catch a lookup that keeps the first clone.
+    std::swap(primary_path, secondary_path);
+    CHECK(!f.platform.capture_name(secondary));
+    CHECK(f.platform.capture_id(R"(\\.\DISPLAY1)") == 0);
+    CHECK(f.platform.capture_name(virtual_output) == R"(\\.\DISPLAY3)");
+
+    // While only the virtual output is usable, the old exact lookup must stay unresolved.
+    f.api->active = {};
+    append_active(f.api->active, existing_virtual, 3, 0, 0);
+    CHECK(!f.platform.capture_name(secondary));
+    CHECK(f.platform.capture_id(R"(\\.\DISPLAY3)") == virtual_output);
+
+    // The secondary returns under a new GDI name and another target takes its old name.
+    f.api->active = extended;
+    auto &returned = f.api->active.m_paths[1];
+    returned.sourceInfo.id = 7;
+    f.api->active.m_modes[returned.sourceInfo.sourceModeInfoIdx].id = 7;
+    append_active(f.api->active, 10, 2, -3200, 0, 1600);
+    CHECK(f.platform.capture_name(secondary) == R"(\\.\DISPLAY7)");
+    CHECK(f.platform.capture_id(R"(\\.\DISPLAY7)") == secondary);
+    CHECK(f.platform.capture_id(R"(\\.\DISPLAY2)") != secondary);
+    CHECK(f.api->writes == 0 && f.api->validates == 0);
+  }
+
   void failure_paths() {
     {
       fixture f;
@@ -276,6 +311,7 @@ namespace {
 int main() {
   try {
     extension_and_reuse();
+    exact_capture_after_topology_transition();
     failure_paths();
     controller_readd();
     std::puts("PASS: temporary extension, stable capture mapping, new lease IDs and precise rollback");

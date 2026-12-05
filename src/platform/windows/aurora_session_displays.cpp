@@ -264,10 +264,16 @@ namespace aurora::session_display {
             id = known;
           }
           if (!id) return {};
+          // A cloned source has no exact capture target. Count all paths, including
+          // ones whose monitor identity or name could not be read.
+          const bool shared_source = std::ranges::count(active->m_paths, source, [](const auto &row) {
+            return address(row.sourceInfo);
+          }) > 1;
+          const bool ready = !shared_source && (!owned || independent_extension(*active, path));
           const auto *mode = source_mode(*active, path);
           auto title = owned ? std::string {"Aurora Virtual Display"} : api->getFriendlyName(path);
           if (title.empty()) title = name;
-          outputs.push_back({{id, std::move(title), owned, !owned || independent_extension(*active, path), false,
+          outputs.push_back({{id, std::move(title), owned, ready, false,
             mode->width, mode->height, refresh_rate(path)},
             std::move(name), source});
         }

@@ -16,7 +16,7 @@ namespace aurora::session_display {
    */
   display_id windows_capture_id(std::string_view output_name);
 
-  /** @brief Resolve a stable inventory ID to its current active capture name. */
+  /** @brief Resolve a stable inventory ID to a capture name only while it has an active, unshared source. */
   std::optional<std::string> windows_capture_name(display_id id);
 
   /** @brief Publish the capture target held by the sole session that owns a switch. Zero releases it. */
