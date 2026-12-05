@@ -5,11 +5,20 @@
 // platform includes
 #include <dxgi1_2.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstring>
+#include <mutex>
+#include <utility>
+
 // local includes
 #include "display.h"
 #include "misc.h"
 #include "src/logging.h"
 #ifdef AURORA_SUNSHINE_HOST
+  #include "aurora_capture_desktop.h"
+  #include "display_wgc.h"
   #include "src/config.h"
   #include "src/display_device.h"
   #include "utf_utils.h"
@@ -85,17 +94,302 @@ constexpr auto __mingw_uuidof<winrt::IDirect3DDxgiInterfaceAccess>() -> GUID con
 #endif
 
 namespace platf::dxgi {
+#ifdef AURORA_SUNSHINE_HOST
+  namespace {
+    using clock = std::chrono::steady_clock;
+
+    /** @brief States of the one exclusion check owned by the active WGC capture. */
+    enum class probe_state { idle, paused, observing, matched, verified };
+
+    /** @brief Shared metadata between the live WGC reader and the curtain worker. */
+    struct {
+      std::mutex mutex;
+      std::condition_variable changed;
+      const void *owner = nullptr;
+      std::uint64_t generation = 0;
+      RECT output {};
+      bool received_frame = false;
+      probe_state stage = probe_state::idle;
+      std::uint64_t id = 0;
+      std::int64_t composed_after = 0;
+    } service_wgc;
+    std::atomic<bool> wgc_failed = false;  ///< Use DDA for the rest of the worker after a backend or proof failure.
+    thread_local const void *service_wgc_reader = nullptr;  ///< The live wrapper calling wgc_capture_t on this thread.
+
+    /** @brief Use the same 100 ns system-relative scale as WGC frame timestamps. */
+    std::int64_t composition_time() {
+      LARGE_INTEGER ticks {}, frequency {};
+      if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency)) return 0;
+      using system_time = std::chrono::duration<std::int64_t, std::ratio<1, 10000000>>;
+      return std::chrono::duration_cast<system_time>(
+        std::chrono::duration<long double> {static_cast<long double>(ticks.QuadPart) / frequency.QuadPart}
+      ).count();
+    }
+
+    /** @brief Return the centered probe rectangle in coordinates relative to a monitor or texture. */
+    RECT probe_rectangle(const RECT &output) {
+      const LONG x = output.left + (output.right - output.left - wgc_privacy_probe::side) / 2;
+      const LONG y = output.top + (output.bottom - output.top - wgc_privacy_probe::side) / 2;
+      return {x, y, x + wgc_privacy_probe::side, y + wgc_privacy_probe::side};
+    }
+
+    /** @brief Read only the tiny generated reference tile from the actual WGC texture. */
+    bool probe_is_captured(ID3D11Texture2D &source) {
+      D3D11_TEXTURE2D_DESC desc {};
+      source.GetDesc(&desc);
+      constexpr auto side = wgc_privacy_probe::side;
+      if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < side || desc.Height < side) return false;
+      const auto x = (desc.Width - side) / 2;
+      const auto y = (desc.Height - side) / 2;
+
+      device_t device;
+      source.GetDevice(&device);
+      device_ctx_t context;
+      device->GetImmediateContext(&context);
+      texture2d_t staging;
+      const D3D11_TEXTURE2D_DESC tile {
+        side, side, 1, 1, desc.Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0
+      };
+      if (FAILED(device->CreateTexture2D(&tile, nullptr, &staging))) return false;
+      const D3D11_BOX region {x, y, 0, x + side, y + side, 1};
+      context->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, &source, 0, &region);
+      D3D11_MAPPED_SUBRESOURCE mapped {};
+      if (FAILED(context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+      const auto unmap = util::fail_guard([&] { context->Unmap(staging.get(), 0); });
+      const auto pixel = [&](int col, int row) {
+        std::uint32_t value;
+        const auto *bytes = static_cast<const std::byte *>(mapped.pData);
+        std::memcpy(&value, bytes + row * mapped.RowPitch + col * sizeof(value), sizeof(value));
+        return value;
+      };
+      return wgc_privacy_probe::matches({
+        pixel(side / 4, side / 4), pixel(side * 3 / 4, side / 4),
+        pixel(side / 4, side * 3 / 4), pixel(side * 3 / 4, side * 3 / 4)
+      });
+    }
+
+    /** @brief Withhold proof frames and release only authorized ordinary desktop images. */
+    capture_e filter_service_frame(ID3D11Texture2D &texture, std::int64_t timestamp) {
+      const auto generation = service_wgc_generation();
+      std::unique_lock lock {service_wgc.mutex};
+      if (wgc_failed || service_wgc.owner != service_wgc_reader ||
+          !aurora::host_service::same_desktop(service_wgc.generation, generation)) return capture_e::reinit;
+
+      if (timestamp <= service_wgc.composed_after || service_wgc.stage == probe_state::paused ||
+          service_wgc.stage == probe_state::matched) return capture_e::timeout;
+      if (service_wgc.stage != probe_state::observing) return capture_e::ok;
+
+      const auto id = service_wgc.id;
+      RECT output = service_wgc.output;
+      lock.unlock();
+      D3D11_TEXTURE2D_DESC desc {};
+      texture.GetDesc(&desc);
+      const bool matched = desc.Width == static_cast<UINT>(output.right - output.left) &&
+                           desc.Height == static_cast<UINT>(output.bottom - output.top) && probe_is_captured(texture);
+      lock.lock();
+      if (matched && service_wgc.id == id && service_wgc.stage == probe_state::observing) {
+        service_wgc.stage = probe_state::matched;
+        service_wgc.changed.notify_all();
+      }
+      return capture_e::timeout;
+    }
+
+    /** @brief Use ordinary WGC's RAM or VRAM path and bind its samples to the service generation. */
+    template<class Capture>
+    class service_wgc_display_t final: public Capture {
+    public:
+      /** @brief Start WGC on the desktop that the service admitted. */
+      bool open(std::uint64_t generation, const std::string &name, const ::video::config_t &config) {
+        admitted = generation;
+        return SUCCEEDED(capture_desktop::on_input_desktop([&] {
+          const auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+          if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return apartment;
+          const auto uninitialize = util::fail_guard([&] { if (SUCCEEDED(apartment)) CoUninitialize(); });
+          if (!allowed() || Capture::init(config, name) || !allowed()) return E_FAIL;
+          DXGI_OUTPUT_DESC desc {};
+          if (FAILED(this->output->GetDesc(&desc)) ||
+              desc.DesktopCoordinates.right - desc.DesktopCoordinates.left < wgc_privacy_probe::side ||
+              desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top < wgc_privacy_probe::side) return E_FAIL;
+          output_bounds = desc.DesktopCoordinates;
+          return S_OK;
+        }));
+      }
+
+      /** @brief Register only a running capture, leaving encoder validation probes unadvertised. */
+      capture_e capture(const display_t::push_captured_image_cb_t &push, const display_t::pull_free_image_cb_t &pull, bool *cursor) override {
+        if (!allowed()) return capture_e::reinit;
+        const auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) {
+          wgc_failed = true;
+          return capture_e::reinit;
+        }
+        const auto uninitialize = util::fail_guard([&] { if (SUCCEEDED(apartment)) CoUninitialize(); });
+        {
+          const std::lock_guard lock {service_wgc.mutex};
+          service_wgc.owner = this;
+          service_wgc.generation = admitted;
+          service_wgc.output = output_bounds;
+          service_wgc.received_frame = false;
+          service_wgc.stage = probe_state::idle;
+          service_wgc.composed_after = 0;
+        }
+        service_wgc_reader = this;
+        const auto detach = util::fail_guard([&] {
+          service_wgc_reader = nullptr;
+          const std::lock_guard lock {service_wgc.mutex};
+          if (service_wgc.owner == this) {
+            service_wgc.owner = nullptr;
+            service_wgc.changed.notify_all();
+          }
+        });
+        started = clock::now();
+        const auto status = Capture::capture(push, pull, cursor);
+        if (status == capture_e::error && allowed()) {
+          wgc_failed = true;
+          BOOST_LOG(warning) << "Aurora service WGC lost capture; using desktop duplication";
+        }
+        return status;
+      }
+
+      /** @brief Discard in-flight samples on any admission change and tag valid images for transport. */
+      capture_e snapshot(const display_t::pull_free_image_cb_t &pull, std::shared_ptr<img_t> &image,
+                         std::chrono::milliseconds timeout, bool cursor) override {
+        if (!allowed()) return capture_e::reinit;
+        const auto status = Capture::snapshot(pull, image, timeout, cursor);
+        if (!allowed()) {
+          image.reset();
+          return capture_e::reinit;
+        }
+        if (status == capture_e::ok && image) {
+          if (!std::exchange(got_frame, true)) {
+            const std::lock_guard lock {service_wgc.mutex};
+            if (service_wgc.owner == this) service_wgc.received_frame = true;
+          }
+          image->service_generation = admitted;
+        } else if (!got_frame && status == capture_e::timeout && clock::now() - started >= 1200ms) {
+          wgc_failed = true;
+          BOOST_LOG(warning) << "Aurora service WGC produced no initial sample; using desktop duplication";
+          return capture_e::reinit;
+        }
+        return status;
+      }
+
+    private:
+      /** @brief Compare with the same generation policy used by service DDA and transport. */
+      bool allowed() const {
+        return !wgc_failed && aurora::host_service::same_desktop(admitted, service_wgc_generation());
+      }
+
+      std::uint64_t admitted = 0;  ///< Ordinary desktop generation that opened this backend.
+      RECT output_bounds {};  ///< Screen coordinates of the actual captured monitor.
+      clock::time_point started;  ///< Start of live acquisition.
+      bool got_frame = false;  ///< Whether this instance has delivered a real sample.
+    };
+  }
+
+  bool service_wgc_enabled() {
+    return !wgc_failed && service_wgc_generation();
+  }
+
+  bool service_wgc_ready() {
+    const auto generation = service_wgc_generation();
+    const std::lock_guard lock {service_wgc.mutex};
+    return !wgc_failed && service_wgc.owner && service_wgc.received_frame &&
+           aurora::host_service::same_desktop(service_wgc.generation, generation);
+  }
+
+  bool service_wgc_privacy_verified() {
+    const auto generation = service_wgc_generation();
+    const std::lock_guard lock {service_wgc.mutex};
+    return !wgc_failed && service_wgc.owner && service_wgc.stage == probe_state::verified &&
+           aurora::host_service::same_desktop(service_wgc.generation, generation);
+  }
+
+  std::optional<wgc_privacy_probe> begin_wgc_privacy_probe() {
+    const auto generation = service_wgc_generation();
+    const std::lock_guard lock {service_wgc.mutex};
+    if (wgc_failed || !service_wgc.owner || !service_wgc.received_frame || service_wgc.stage != probe_state::idle ||
+        !aurora::host_service::same_desktop(service_wgc.generation, generation)) return std::nullopt;
+    service_wgc.stage = probe_state::paused;
+    return wgc_privacy_probe {++service_wgc.id, probe_rectangle(service_wgc.output)};
+  }
+
+  bool verify_wgc_privacy_probe(const wgc_privacy_probe &probe, std::chrono::milliseconds timeout, const std::function<bool()> &paint) {
+    const auto generation = service_wgc_generation();
+    const auto before_paint = composition_time();
+    std::unique_lock lock {service_wgc.mutex};
+    if (!before_paint || !service_wgc.owner || service_wgc.id != probe.id ||
+        service_wgc.stage != probe_state::paused ||
+        !aurora::host_service::same_desktop(service_wgc.generation, generation)) return false;
+    service_wgc.composed_after = before_paint;
+    service_wgc.stage = probe_state::observing;
+    lock.unlock();
+    if (!paint()) return false;
+    lock.lock();
+    return service_wgc.changed.wait_for(lock, timeout, [&] {
+      return !service_wgc.owner || service_wgc.id != probe.id ||
+             service_wgc.generation != generation || service_wgc.stage == probe_state::matched;
+    }) && service_wgc.owner && service_wgc.id == probe.id &&
+           service_wgc.generation == generation && service_wgc.stage == probe_state::matched;
+  }
+
+  bool finish_wgc_privacy_probe(const wgc_privacy_probe &probe, bool verified) {
+    const auto generation = service_wgc_generation();
+    const auto after_removal = composition_time();
+    const std::lock_guard lock {service_wgc.mutex};
+    if (!service_wgc.owner || service_wgc.id != probe.id ||
+        !aurora::host_service::same_desktop(service_wgc.generation, generation)) return false;
+    if (verified && after_removal && service_wgc.stage == probe_state::matched) {
+      service_wgc.composed_after = after_removal;
+      service_wgc.stage = probe_state::verified;
+      return true;
+    }
+    wgc_failed = true;
+    BOOST_LOG(warning) << "Aurora service WGC could not verify curtain exclusion; using desktop duplication";
+    return false;
+  }
+
+  void release_wgc_privacy_probe(const wgc_privacy_probe &probe) {
+    const std::lock_guard lock {service_wgc.mutex};
+    if (service_wgc.id == probe.id && service_wgc.stage == probe_state::verified) {
+      service_wgc.stage = probe_state::idle;
+    }
+  }
+
+  std::shared_ptr<display_t> open_service_wgc(mem_type_e type, const std::string &name, const ::video::config_t &config) {
+    const auto generation = service_wgc_generation();
+    if (!generation || wgc_failed || config.dynamicRange || config.aurora_client_cursor) return {};
+    if (type == mem_type_e::dxgi) {
+      auto display = std::make_shared<service_wgc_display_t<display_wgc_vram_t>>();
+      if (display->open(generation, name, config)) return display;
+    } else if (type == mem_type_e::system) {
+      auto display = std::make_shared<service_wgc_display_t<display_wgc_ram_t>>();
+      if (display->open(generation, name, config)) return display;
+    } else {
+      return {};
+    }
+    if (aurora::host_service::same_desktop(generation, service_wgc_generation())) {
+      wgc_failed = true;
+      BOOST_LOG(warning) << "Aurora service WGC could not open the ordinary desktop; using desktop duplication";
+    }
+    return {};
+  }
+#endif
+
   wgc_capture_t::wgc_capture_t() {
     InitializeConditionVariable(&frame_present_cv);
   }
 
   wgc_capture_t::~wgc_capture_t() {
-    if (capture_session) {
-      capture_session.Close();
-    }
-    if (frame_pool) {
-      frame_pool.Close();
-    }
+    const auto close = [](const auto &object) {
+      try {
+        if (object) object.Close();
+      } catch (const winrt::hresult_error &e) {
+        BOOST_LOG(debug) << "Windows Graphics Capture object already unavailable during close: "sv << e.code();
+      }
+    };
+    close(capture_session);
+    close(frame_pool);
     item = nullptr;
     capture_session = nullptr;
     frame_pool = nullptr;
@@ -149,6 +443,14 @@ namespace platf::dxgi {
     if (FAILED(display->output->GetDesc(&output_desc))) {
       return -1;
     }
+#ifdef AURORA_SUNSHINE_HOST
+    const bool service = aurora::host_service::active();
+    const auto capture_generation = service_wgc_generation();
+    if (service && (!capture_generation ||
+        (output_desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && output_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED))) {
+      return -1;
+    }
+#endif
 
     display->capture_format = config.dynamicRange ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     if (!create_session(display->device.get(), output_desc.Monitor, display->capture_format)) {
@@ -179,7 +481,19 @@ namespace platf::dxgi {
       BOOST_LOG(warning) << "Screen capture may be capped to 60fps on this device for this release of Windows: failed to set MinUpdateInterval: [0x"sv << util::hex(e.code()).to_string_view() << ']';
     }
     try {
-      frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
+#ifdef AURORA_SUNSHINE_HOST
+      if (service) {
+        if (!aurora::host_service::same_desktop(capture_generation, service_wgc_generation())) return -1;
+        frame_pool.FrameArrived([this, capture_generation](const auto &sender, const auto &args) {
+          if (aurora::host_service::same_desktop(capture_generation, service_wgc_generation())) {
+            on_frame_arrived(sender, args);
+          }
+        });
+      } else
+#endif
+      {
+        frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
+      }
       capture_session.StartCapture();
     } catch (winrt::hresult_error &e) {
       BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to start capture: [0x"sv << util::hex(e.code()).to_string_view() << ']';
@@ -194,6 +508,11 @@ namespace platf::dxgi {
    * Acquire a read-write lock, make the produced frame available to the capture thread, then wake the capture thread.
    */
   void wgc_capture_t::on_frame_arrived(winrt::Direct3D11CaptureFramePool const &sender, winrt::IInspectable const &) {
+#ifdef AURORA_SUNSHINE_HOST
+    const bool service = aurora::host_service::active();
+    const auto generation = service_wgc_generation();
+    if (service && !generation) return;
+#endif
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame {nullptr};
     try {
       frame = sender.TryGetNextFrame();
@@ -201,6 +520,9 @@ namespace platf::dxgi {
       BOOST_LOG(warning) << "Failed to capture frame: "sv << e.code();
       return;
     }
+#ifdef AURORA_SUNSHINE_HOST
+    if (service && !aurora::host_service::same_desktop(generation, service_wgc_generation())) return;
+#endif
     if (frame != nullptr) {
       AcquireSRWLockExclusive(&frame_lock);
       if (produced_frame) {
@@ -239,13 +561,26 @@ namespace platf::dxgi {
       return capture_e::timeout;
     }
 
-    auto capture_access = consumed_frame.Surface().as<winrt::IDirect3DDxgiInterfaceAccess>();
-    if (capture_access == nullptr) {
+    try {
+      const auto capture_access = consumed_frame.Surface().as<winrt::IDirect3DDxgiInterfaceAccess>();
+      texture2d_t texture;
+      if (!capture_access || FAILED(capture_access->GetInterface(IID_ID3D11Texture2D, (void **) &texture)) || !texture) {
+        return capture_e::error;
+      }
+      const auto timestamp = consumed_frame.SystemRelativeTime().count();
+#ifdef AURORA_SUNSHINE_HOST
+      if (service_wgc_reader) {
+        const auto status = filter_service_frame(*texture, timestamp);
+        if (status != capture_e::ok) return status;
+      }
+#endif
+      out_time = timestamp;
+      *out = texture.release();
+      return capture_e::ok;
+    } catch (const winrt::hresult_error &e) {
+      BOOST_LOG(warning) << "Could not read a Windows Graphics Capture sample: "sv << e.code();
       return capture_e::error;
     }
-    capture_access->GetInterface(IID_ID3D11Texture2D, (void **) out);
-    out_time = consumed_frame.SystemRelativeTime().count();  // raw ticks from query performance counter
-    return capture_e::ok;
   }
 
   capture_e wgc_capture_t::release_frame() {

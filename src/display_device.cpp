@@ -35,6 +35,7 @@
   #include <display_device/windows/win_display_device.h>
   #if defined(AURORA_SUNSHINE_HOST)
     #include "AuroraHostPrivacyOverlay.h"
+    #include "platform/windows/display_wgc.h"
     #include <atomic>
     #include <display_device/windows/win_api_utils.h>
     #include <future>
@@ -1061,6 +1062,33 @@ namespace display_device {
 
   namespace {
     constexpr auto curtain_class = L"AuroraPrivacyCurtain";
+    constexpr auto reference_class = L"AuroraPrivacyCaptureReference";
+
+    /** @brief Paint a short-lived, generated pattern below the excluded service curtain. */
+    LRESULT CALLBACK curtain_reference_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+      if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
+      PAINTSTRUCT paint {};
+      const auto dc = BeginPaint(window, &paint);
+      if (!GetWindowLongPtrW(window, GWLP_USERDATA)) {
+        FillRect(dc, &paint.rcPaint, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        EndPaint(window, &paint);
+        return 0;
+      }
+      using probe_t = platf::dxgi::wgc_privacy_probe;
+      constexpr int half = probe_t::side / 2;
+      for (int i = 0; i < 4; ++i) {
+        const int x = i % 2 * half;
+        const int y = i / 2 * half;
+        const RECT square {x, y, x + half, y + half};
+        const auto brush = CreateSolidBrush(probe_t::colors[i]);
+        if (brush) {
+          FillRect(dc, &square, brush);
+          DeleteObject(brush);
+        }
+      }
+      EndPaint(window, &paint);
+      return 0;
+    }
 
     bool curtain_dwm_ready() {
       BOOL active = FALSE;
@@ -1180,6 +1208,17 @@ namespace display_device {
         curtain.visible = false;
         if (!signaled) started.set_value(false);
       });
+      const bool service = aurora::host_service::active();
+      std::optional<platf::dxgi::wgc_privacy_probe> probe;
+      bool proof_completed = false;
+      const auto release_proof = util::fail_guard([&] {
+        if (!probe) return;
+        if (proof_completed) {
+          platf::dxgi::release_wgc_privacy_probe(*probe);
+        } else {
+          platf::dxgi::finish_wgc_privacy_probe(*probe, false);
+        }
+      });
       try {
         if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) || !curtain_on_input_desktop()) {
           BOOST_LOG(warning) << "Aurora privacy screen requires the interactive desktop and per-monitor DPI support";
@@ -1200,9 +1239,14 @@ namespace display_device {
           return;
         }
         const auto unregister = util::fail_guard([&] { UnregisterClassW(curtain_class, instance); });
-        const auto &profile = platf::aurora_profile();
+        // Service mode only paints the built-in template. It has no artwork input.
+        std::filesystem::path profile;
+        std::optional<aurora::host::PrivacyScreensaverImage> image;
         auto artwork_revision = curtain.artwork_revision.load();
-        auto image = aurora::host::PrivacyScreensaverImage::load(profile);
+        if (!service) {
+          profile = platf::aurora_profile();
+          image = aurora::host::PrivacyScreensaverImage::load(profile);
+        }
         std::vector<HWND> windows;
         windows.reserve(monitors->size());
         const auto close_windows = util::fail_guard([&] {
@@ -1234,6 +1278,28 @@ namespace display_device {
           }
           return true;
         };
+        HWND reference = nullptr;
+        bool registered_reference = false;
+        const auto close_reference = util::fail_guard([&] {
+          if (reference) DestroyWindow(reference);
+          if (registered_reference) UnregisterClassW(reference_class, instance);
+        });
+        if (service) {
+          probe = platf::dxgi::begin_wgc_privacy_probe();
+          if (!probe) return;
+          window_class.lpfnWndProc = curtain_reference_proc;
+          window_class.lpszClassName = reference_class;
+          registered_reference = RegisterClassW(&window_class) != 0;
+          if (!registered_reference) return;
+          const auto &rect = probe->screen;
+          reference = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, reference_class,
+            L"", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left,
+            rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+          if (!reference ||
+              !SetWindowPos(reference, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) return;
+          UpdateWindow(reference);
+        }
+
         for (const auto window : windows) {
           if (stop.stop_requested() ||
               !SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
@@ -1247,6 +1313,30 @@ namespace display_device {
           return;
         }
 
+        if (probe) {
+          const auto reference_covered = [&] {
+            for (auto above = GetWindow(reference, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
+              const auto found = std::ranges::find(windows, above);
+              if (found == windows.end()) continue;
+              const auto &bounds = (*monitors)[found - windows.begin()].rectangle;
+              RECT intersection {};
+              if (IntersectRect(&intersection, &bounds, &probe->screen) && EqualRect(&intersection, &probe->screen)) return true;
+            }
+            return false;
+          };
+          const auto paint_reference = [&] {
+            if (!reference_covered() || !curtain_on_input_desktop()) return false;
+            SetWindowLongPtrW(reference, GWLP_USERDATA, 1);
+            return RedrawWindow(reference, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW) && SUCCEEDED(DwmFlush());
+          };
+          const bool captured = platf::dxgi::verify_wgc_privacy_probe(*probe, std::chrono::milliseconds(900), paint_reference) &&
+                                reference_covered() && windows_valid() && curtain_on_input_desktop();
+          if (DestroyWindow(reference)) reference = nullptr;
+          if (!captured || reference || FAILED(DwmFlush())) return;
+          proof_completed = platf::dxgi::finish_wgc_privacy_probe(*probe, true);
+          if (!proof_completed) return;
+        }
+
         curtain.visible = true;
         started.set_value(true);
         signaled = true;
@@ -1256,8 +1346,12 @@ namespace display_device {
             if (message.message == WM_QUIT) return;
             DispatchMessageW(&message);
           }
+          if (service && (!platf::dxgi::service_wgc_privacy_verified() || !curtain_on_input_desktop() || !windows_valid())) {
+            BOOST_LOG(info) << "Aurora service privacy curtain lost its ordinary capture; releasing it";
+            return;
+          }
           const auto requested_revision = curtain.artwork_revision.load();
-          if (requested_revision != artwork_revision) {
+          if (!service && requested_revision != artwork_revision) {
             artwork_revision = requested_revision;
             auto replacement = aurora::host::PrivacyScreensaverImage::load(profile);
             std::error_code error;
@@ -1281,17 +1375,36 @@ namespace display_device {
   }
 
   bool aurora_wgc_capture_selected() {
+    if (aurora::host_service::active()) return platf::dxgi::service_wgc_ready();
     return config::video.capture == "wgc" || (config::video.capture.empty() && aurora_auto_wgc.load());
   }
 
+  bool aurora_service_wgc_available() {
+    static const bool supported_os = curtain_os_supported();
+    return supported_os && platf::dxgi::service_wgc_enabled() && curtain_dwm_ready();
+  }
+
   bool aurora_screensaver_supported() {
+    if (aurora::host_service::active()) return aurora_service_wgc_available() && platf::dxgi::service_wgc_ready();
     static const bool supported_os = curtain_os_supported();
     return supported_os && curtain_dwm_ready() && (config::video.capture.empty() || config::video.capture == "wgc");
   }
 
+  void aurora_release_service_curtain() {
+    const std::lock_guard lock {curtain.mutex};
+    curtain.worker = {};
+  }
+
   /** @brief Apply a Windows capture power request only outside privacy modes. */
   static bool request_capture_display_power(EXECUTION_STATE flags) {
-    const std::scoped_lock lock {DD_DATA.mutex, curtain.mutex};
+    std::unique_lock settings_lock {DD_DATA.mutex, std::defer_lock};
+    std::unique_lock curtain_lock {curtain.mutex, std::defer_lock};
+    // Privacy activation waits for this capture thread to check a frame.
+    if (flags & ES_CONTINUOUS) {
+      if (std::try_lock(settings_lock, curtain_lock) != -1) return false;
+    } else {
+      std::lock(settings_lock, curtain_lock);
+    }
     if (config::aurora_display_exclusive || config::aurora_privacy_screensaver ||
         aurora_display_off_active || curtain.sessions) {
       return false;
@@ -1317,10 +1430,11 @@ namespace display_device {
 
   bool aurora_screensaver_active() {
     std::lock_guard lock {curtain.mutex};
-    return curtain.covered();
+    return curtain.covered() && (!aurora::host_service::active() || platf::dxgi::service_wgc_privacy_verified());
   }
 
   bool aurora_screensaver_refresh_artwork() {
+    if (aurora::host_service::active()) return false;
     std::lock_guard lock {curtain.mutex};
     if (!curtain.sessions || curtain.test_overlay || !curtain.visible.load()) return false;
     ++curtain.artwork_revision;
@@ -1332,9 +1446,9 @@ namespace display_device {
     if (curtain.sessions == 0) {
       if (!aurora_screensaver_supported() || !aurora_wgc_capture_selected()) return false;
       try {
-        const auto &profile = platf::aurora_profile();
-        if (aurora::host::privacy_uiaccess_requested(profile)) {
-          curtain.test_overlay = aurora::host::PrivacyTestOverlay::start(profile);
+        const bool service = aurora::host_service::active();
+        if (!service && aurora::host::privacy_uiaccess_requested(platf::aurora_profile())) {
+          curtain.test_overlay = aurora::host::PrivacyTestOverlay::start(platf::aurora_profile());
           if (!curtain.test_overlay) {
             BOOST_LOG(warning) << "Aurora could not start the installed UIAccess privacy test overlay";
             return false;
@@ -1354,7 +1468,7 @@ namespace display_device {
         return false;
       }
     }
-    if (!curtain.covered()) {
+    if (!curtain.covered() || (aurora::host_service::active() && !platf::dxgi::service_wgc_privacy_verified())) {
       if (curtain.sessions == 0) {
         curtain.worker = {};
         curtain.test_overlay.reset();

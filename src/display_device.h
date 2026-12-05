@@ -219,6 +219,10 @@ namespace display_device {
   [[nodiscard]] std::string aurora_close_local_displays(int width, int height);
   [[nodiscard]] bool aurora_restore_local_displays();
   [[nodiscard]] bool aurora_screensaver_supported();
+  /** @brief Whether the authorized ordinary service desktop may try WGC. */
+  [[nodiscard]] bool aurora_service_wgc_available();
+  /** @brief Remove an ordinary-desktop service curtain before returning to DDA. */
+  void aurora_release_service_curtain();
   [[nodiscard]] bool aurora_wgc_capture_selected();
   void aurora_try_wgc_for_auto_capture(bool enabled);
   [[nodiscard]] bool aurora_screensaver_active();

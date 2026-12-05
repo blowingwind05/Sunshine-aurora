@@ -43,6 +43,7 @@ typedef enum _D3DKMT_GPU_PREFERENCE_QUERY_STATE : DWORD {
 #include "src/config.h"
 #include "src/aurora_host_service.h"
 #ifdef AURORA_SUNSHINE_HOST
+  #include "display_wgc.h"
   #include "src/aurora_capture_geometry.h"
   #include "src/platform/windows/aurora_capture_desktop.h"
   #include "src/platform/windows/aurora_session_displays.h"
@@ -1087,7 +1088,16 @@ namespace platf {
    */
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    const bool wgc_only = !aurora::host_service::active() && display_device::aurora_wgc_capture_selected();
+    const bool service = aurora::host_service::active();
+    if (service && !config.aurora_client_cursor) {
+      if (display_device::aurora_service_wgc_available()) {
+        if (auto capture = dxgi::open_service_wgc(hwdevice_type, display_name, config)) return capture;
+      }
+      // Locked/denied desktops cannot carry an ordinary-desktop curtain proof.
+      // An ordinary DDA fallback also waits for any service curtain to close.
+      display_device::aurora_release_service_curtain();
+    }
+    const bool wgc_only = !service && display_device::aurora_wgc_capture_selected();
 #else
     const bool wgc_only = false;
 #endif
