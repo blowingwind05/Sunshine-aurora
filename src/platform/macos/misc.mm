@@ -64,12 +64,14 @@ namespace platf {
    * @return True when screen-capture permission is granted.
    */
   extern "C" bool CGPreflightScreenCaptureAccess(void) __attribute__((weak_import));
+  #ifndef AURORA_SUNSHINE_HOST
   /**
    * @brief Request macOS screen-capture permission from the user.
    *
    * @return True when screen-capture permission is granted.
    */
   extern "C" bool CGRequestScreenCaptureAccess(void) __attribute__((weak_import));
+  #endif
 #endif
 
   namespace {
@@ -85,21 +87,11 @@ namespace platf {
   }
 
   /**
-   * @brief Initialize the macOS platform and request missing permissions at startup.
+   * @brief Initialize the macOS platform and check screen capture access.
+   * The Aurora desktop app handles user-initiated permission requests for its managed host.
    * @return A cleanup guard when screen capture is available, or null otherwise.
    */
   std::unique_ptr<deinit_t> init() {
-#ifdef AURORA_SUNSHINE_HOST
-    // Queue the asynchronous accessibility request before the screen-capture check can return.
-    if (!AXIsProcessTrusted()) {
-      const void *keys[] = {kAXTrustedCheckOptionPrompt};
-      const void *values[] = {kCFBooleanTrue};
-      if (const auto options = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)) {
-        AXIsProcessTrustedWithOptions(options);
-        CFRelease(options);
-      }
-    }
-#endif
     // This will generate a warning about CGPreflightScreenCaptureAccess and
     // CGRequestScreenCaptureAccess being unavailable before macOS 10.15, but
     // we have a guard to prevent it from being called on those earlier systems.
@@ -115,11 +107,16 @@ namespace platf {
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 #pragma clang diagnostic ignored "-Wtautological-pointer-compare"
     if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:((NSOperatingSystemVersion) {10, 15, 0})] &&
-        // Double check that these weakly-linked symbols have been loaded:
-        CGPreflightScreenCaptureAccess != nullptr && CGRequestScreenCaptureAccess != nullptr && !CGPreflightScreenCaptureAccess()) {
+        CGPreflightScreenCaptureAccess != nullptr && !CGPreflightScreenCaptureAccess()) {
       BOOST_LOG(error) << "No screen capture permission!"sv;
+#ifdef AURORA_SUNSHINE_HOST
+      BOOST_LOG(error) << "Open Aurora -> This Mac to request screen capture permission."sv;
+#else
       BOOST_LOG(error) << "Please activate it in 'System Preferences' -> 'Privacy' -> 'Screen Recording'"sv;
-      CGRequestScreenCaptureAccess();
+      if (CGRequestScreenCaptureAccess != nullptr) {
+        CGRequestScreenCaptureAccess();
+      }
+#endif
       return nullptr;
     }
 #pragma clang diagnostic pop

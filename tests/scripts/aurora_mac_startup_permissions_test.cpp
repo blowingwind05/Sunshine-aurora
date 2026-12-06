@@ -1,6 +1,6 @@
 /**
  * @file tests/scripts/aurora_mac_startup_permissions_test.cpp
- * @brief Verify startup permission requests with stand-ins for the macOS permission APIs.
+ * @brief Verify that Aurora Host checks access without requesting permissions at startup.
  */
 
 #include <ApplicationServices/ApplicationServices.h>
@@ -68,9 +68,12 @@ int main() {
       requests.clear();
 
       const auto platform = platf::init();
-      const std::string expected = std::string(accessibility ? "" : "A") + (screen ? "" : "S");
-      if (requests != expected || static_cast<bool>(platform) != screen) {
-        std::cerr << "Expected permission requests '" << expected << "', got '" << requests << "'\n";
+      if (!requests.empty()) {
+        std::cerr << "Aurora Host requested permissions during startup: " << requests << '\n';
+        return 1;
+      }
+      if (static_cast<bool>(platform) != screen) {
+        std::cerr << "Platform initialization must reflect screen capture access\n";
         return 1;
       }
     }
