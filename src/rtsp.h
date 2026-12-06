@@ -102,6 +102,9 @@ namespace rtsp_stream {
     std::string client_cert;  ///< PEM certificate for the paired Moonlight client.
 #ifdef AURORA_SUNSHINE_HOST
     std::string aurora_safety_id;  ///< Logical Aurora session, shared across playback replacements.
+  #ifdef _WIN32
+    int aurora_live_bitrate_limit_kbps = 0;  ///< Independent live ceiling requested by the paired client.
+  #endif
 #endif
   };
 

@@ -1574,6 +1574,7 @@ namespace rtsp_stream {
           fecPercentage,
           audioBitrateAdjustment,
           config::video.max_bitrate,
+          session.aurora_live_bitrate_limit_kbps,
         };
       }
 #endif

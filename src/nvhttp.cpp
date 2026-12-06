@@ -728,6 +728,12 @@ namespace nvhttp {
     launch_session->client_name = identity ? identity->second : last_verified_client_name;
 #ifdef AURORA_SUNSHINE_HOST
     if (identity && launch_session->rtsp_cipher) {
+  #ifdef _WIN32
+      const auto [limit, end] = args.equal_range("auroraVideoBitrateLimitKbps");
+      if (limit != end && std::next(limit) == end) {
+        launch_session->aurora_live_bitrate_limit_kbps = aurora::video_bitrate::parse_live_ceiling(limit->second);
+      }
+  #endif
       auto id = get_arg(args, "auroraSafetySession", "");
       if (aurora::session_safety::valid_id(id)) {
         launch_session->aurora_safety_id = std::move(id);
