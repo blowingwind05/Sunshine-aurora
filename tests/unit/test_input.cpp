@@ -188,7 +188,7 @@ TEST_F(InputGamepadSessionTest, DisplayBarrierSerializesPauseValidationAndResume
   next();
   next();
   EXPECT_EQ(calls.size(), 3);  // Duplicate begin and replay are harmless.
-  ASSERT_TRUE(input::enqueue_display_switch(session, generation + 1, [] { return false; }, validator));
+  ASSERT_TRUE(input::enqueue_display_switch(session, generation + 1, [] { return false; }, validator, false));
   input::passthrough(session, display_barrier(generation + 1, 0xF0E0D0C0), true);
   next();
   next();

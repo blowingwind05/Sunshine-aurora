@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@
   #include "src/platform/macos/aurora_capture_geometry.h"
   #include "src/platform/macos/aurora_capture_target.h"
   #include "src/platform/macos/aurora_virtual_monitor.h"
+  #include "src/platform/aurora_session_safety.h"
   #import "src/platform/macos/sc_capture.h"
 #endif
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
@@ -82,6 +84,7 @@ namespace platf {
       CGDirectDisplayID id;
       mac_capture::geometry_t geometry;
       std::optional<std::uint32_t> virtual_serial;
+      unsigned capture_fps = 0;  ///< Explicit cadence for an exact media reconfiguration.
       bool ready = false;
       bool failed = false;
       bool input_enabled = false;
@@ -98,6 +101,7 @@ namespace platf {
     std::mutex exact_mutex;  ///< Protects the exclusive selection and readiness.
     const aurora_capture_target_t *exact_owner = nullptr;  ///< Session guard that owns the pin.
     std::shared_ptr<exact_target_t> exact_target;  ///< Never cleared implicitly on capture failure.
+    std::shared_ptr<display_t> prepared_media_capture;  ///< Unconsumed capture owned by the current exact guard.
 
     /** @brief Read the actual active display geometry without a primary-display fallback. */
     std::optional<mac_capture::geometry_t> exact_geometry(CGDirectDisplayID id, const mac_capture::geometry_t *verified_virtual = nullptr) {
@@ -115,8 +119,10 @@ namespace platf {
     }
 
     /** @brief Require exact lease evidence for a known or Aurora-branded virtual display. */
-    std::shared_ptr<exact_target_t> prepare_exact_target(CGDirectDisplayID id, const aurora_capture_lease_check &owns_virtual) {
-      if (!id || config::aurora_privacy_screensaver || !is_screen_capture_allowed()) {
+    std::shared_ptr<exact_target_t> prepare_exact_target(CGDirectDisplayID id, const aurora_capture_lease_check &owns_virtual,
+      bool preflight_only = false) {
+      if (!id || config::aurora_privacy_screensaver ||
+          !(preflight_only ? CGPreflightScreenCaptureAccess() : is_screen_capture_allowed())) {
         return {};
       }
       using display_device::aurora_virtual_monitor_t;
@@ -282,11 +288,15 @@ namespace platf {
   }
 
   aurora_capture_target_t::~aurora_capture_target_t() {
-    std::lock_guard lock {exact_mutex};
-    if (exact_owner == this) {
-      pause_pointer(*exact_target);
-      exact_target.reset();
-      exact_owner = nullptr;
+    std::shared_ptr<display_t> retired;
+    {
+      std::lock_guard lock {exact_mutex};
+      if (exact_owner == this) {
+        pause_pointer(*exact_target);
+        retired = std::move(prepared_media_capture);
+        exact_target.reset();
+        exact_owner = nullptr;
+      }
     }
   }
 
@@ -622,9 +632,13 @@ namespace platf {
       std::shared_ptr<exact_target_t> target;
       std::shared_ptr<av_samples_t> samples = std::make_shared<av_samples_t>();
       std::shared_ptr<av_sample_buf_t> first_frame;
+      std::chrono::steady_clock::time_point first_frame_received {};
       SCCapture *sc_capture {};
       OSType format {};
       int output_width {}, output_height {};
+      bool staging_media = false;  ///< Candidate is inspecting samples without owning the active guard.
+      std::shared_ptr<exact_target_t> previous;  ///< Exact target revision expected at activation, if one exists.
+      std::unique_ptr<video::encode_session_t> prepared_encoder;  ///< Encoder proven against a candidate sample.
 
       explicit exact_mac_display_t(std::shared_ptr<exact_target_t> requested):
           target {std::move(requested)} {}
@@ -640,7 +654,7 @@ namespace platf {
       /** @brief Report intentional retargeting separately from failure or guard teardown. */
       capture_e status() const {
         std::lock_guard lock {exact_mutex};
-        if (exact_target != target) {
+        if (staging_media ? exact_target != previous : exact_target != target) {
           return exact_target ? capture_e::reinit : capture_e::error;
         }
         if (target->failed || [sc_capture failed] || !target_geometry_matches(*target)) {
@@ -654,10 +668,22 @@ namespace platf {
 
       /** @brief Verify this sample matches the selected AVCapture output. */
       bool valid_frame(const std::shared_ptr<av_sample_buf_t> &sample) const {
-        const auto image = sample ? CMSampleBufferGetImageBuffer(sample->buf) : nullptr;
+        const auto image = sample && CMSampleBufferDataIsReady(sample->buf) ? CMSampleBufferGetImageBuffer(sample->buf) : nullptr;
         return image && CVPixelBufferGetWidth(image) == static_cast<size_t>(output_width) &&
                CVPixelBufferGetHeight(image) == static_cast<size_t>(output_height) &&
                CVPixelBufferGetPixelFormatType(image) == format;
+      }
+
+      /** @brief Exclude blank, suspended and placeholder ScreenCaptureKit samples from the initial proof. */
+      bool complete_frame(const av_sample_buf_t &sample) const {
+        const auto attachments = CMSampleBufferGetSampleAttachmentsArray(sample.buf, false);
+        if (!attachments || !CFArrayGetCount(attachments)) return false;
+        const auto metadata = static_cast<CFDictionaryRef>(CFArrayGetValueAtIndex(attachments, 0));
+        if (!metadata || CFGetTypeID(metadata) != CFDictionaryGetTypeID()) return false;
+        const auto status = static_cast<CFNumberRef>(CFDictionaryGetValue(metadata, (__bridge CFStringRef) SCStreamFrameInfoStatus));
+        int state = -1;
+        return status && CFGetTypeID(status) == CFNumberGetTypeID() &&
+               CFNumberGetValue(status, kCFNumberIntType, &state) && state == SCFrameStatusComplete;
       }
 
       std::shared_ptr<av_sample_buf_t> take_frame() {
@@ -686,18 +712,18 @@ namespace platf {
         output_width = config.width;
         output_height = config.height;
         format = videotoolbox_pixel_format(config);
-        display_power_guard = display_device::keep_display_awake("Aurora exact display capture");
+        if (!staging_media) display_power_guard = display_device::keep_display_awake("Aurora exact display capture");
 
         @autoreleasepool {
           @try {
             // Exact capture uses a client-drawn cursor after the presentation barrier, even
             // when the stream originally negotiated relative pointer mode.
-            if (target->virtual_serial) {
-              // AVCaptureScreenInput can reject newly added virtual displays during a live retarget.
+            if (target->virtual_serial || target->capture_fps) {
+              // Stage a separate ScreenCaptureKit stream without reconfiguring the live source.
               sc_capture = [[SCCapture alloc] initWithDisplayID:display_id width:output_width height:output_height
-                                                    frameRate:config.framerate pixelFormat:format];
+                                                    frameRate:config.framerate pixelFormat:format exactCadence:target->capture_fps != 0];
               if (!sc_capture || ![sc_capture start]) {
-                BOOST_LOG(warning) << "Aurora ScreenCaptureKit could not start on virtual display " << display_id;
+                BOOST_LOG(warning) << "Aurora ScreenCaptureKit could not start on exact display " << display_id;
                 return false;
               }
             } else {
@@ -715,14 +741,15 @@ namespace platf {
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (std::chrono::steady_clock::now() < deadline && status() == capture_e::ok) {
           if (auto sample = take_frame()) {
-            if (!valid_frame(sample)) {
+            if (!valid_frame(sample) || (target->capture_fps && !complete_frame(*sample))) {
               continue;
             }
             std::lock_guard lock {exact_mutex};
-            if (exact_target != target || target->failed || !target_geometry_matches(*target)) {
+            if ((staging_media ? exact_target != previous : exact_target != target) || target->failed || !target_geometry_matches(*target)) {
               return false;
             }
             first_frame = std::move(sample);
+            first_frame_received = std::chrono::steady_clock::now();
             target->ready = true;
             return true;
           }
@@ -805,6 +832,81 @@ namespace platf {
         }
       }
     };
+  }
+
+  bool aurora_media_capture_available() {
+    return CGPreflightScreenCaptureAccess() && aurora_safety::lock_available();
+  }
+
+  /** @brief Require a known high-refresh source for 120/144 FPS, even if the pixel dimensions have not changed. */
+  static bool media_capture_rate_available(const exact_target_t &target) {
+    const auto mode = CGDisplayCopyDisplayMode(target.id);
+    double refresh = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
+    if (mode) CGDisplayModeRelease(mode);
+    if ((!std::isfinite(refresh) || refresh <= 0) && target.virtual_serial) {
+      const auto owned = display_device::aurora_virtual_monitor_t::enumerate_owned();
+      if (owned) {
+        const auto found = std::ranges::find_if(*owned, [&](const auto &entry) { return entry.id == target.id; });
+        if (found != owned->end()) refresh = found->refresh_rate;
+      }
+    }
+    return std::isfinite(refresh) && refresh > 0 ? refresh >= target.capture_fps * 0.99 : target.capture_fps <= 60;
+  }
+
+  std::shared_ptr<display_t> aurora_prepare_media_capture(const aurora_capture_target_t *owner, CGDirectDisplayID id,
+    const aurora_capture_lease_check &owns_virtual, const video::config_t &config, std::uint32_t generation,
+    const std::function<std::unique_ptr<video::encode_session_t>(display_t &)> &prepare_encoder) {
+    if (!generation || config.dynamicRange || config.chromaSamplingType || !aurora_media_capture_available()) return {};
+    auto target = prepare_exact_target(id, owns_virtual, true);
+    if (!target) return {};
+    target->capture_fps = config.framerate;
+    if (!media_capture_rate_available(*target)) return {};
+    auto prepared = std::make_shared<exact_mac_display_t>(std::move(target));
+    prepared->staging_media = true;
+    prepared->aurora_media_generation = generation;
+    {
+      std::lock_guard lock {exact_mutex};
+      if (exact_owner != owner || prepared_media_capture ||
+          (exact_target && (exact_target->id != id || !exact_target->ready || exact_target->failed))) return {};
+      prepared->previous = exact_target;
+    }
+    if (!prepared->open(config)) return {};
+    prepared->prepared_encoder = prepare_encoder(*prepared);
+    return prepared->prepared_encoder && prepared->status() == capture_e::ok ? prepared : nullptr;
+  }
+
+  bool aurora_activate_media_capture(std::unique_ptr<aurora_capture_target_t> &owner, const std::shared_ptr<display_t> &candidate) {
+    const auto prepared = std::dynamic_pointer_cast<exact_mac_display_t>(candidate);
+    if (!prepared || !prepared->prepared_encoder || !aurora_media_capture_available() ||
+        !media_capture_rate_available(*prepared->target)) return false;
+    auto power = display_device::keep_display_awake("Aurora exact display capture");
+    const std::lock_guard lock {exact_mutex};
+    if (!prepared->staging_media || exact_owner != owner.get() || prepared_media_capture ||
+        exact_target != prepared->previous || !prepared->target->ready || prepared->target->failed ||
+        (exact_target && (!exact_target->ready || exact_target->failed)) ||
+        std::chrono::steady_clock::now() - prepared->first_frame_received > 2s ||
+        [prepared->sc_capture failed] || !target_geometry_matches(*prepared->target)) return false;
+
+    if (!owner) owner.reset(new aurora_capture_target_t);
+    if (exact_target) pause_pointer(*exact_target);
+    exact_owner = owner.get();
+    exact_target = prepared->target;
+    prepared->staging_media = false;
+    prepared->previous.reset();
+    prepared->display_power_guard = std::move(power);
+    prepared_media_capture = prepared;
+    return true;
+  }
+
+  std::shared_ptr<display_t> aurora_take_media_capture(std::uint32_t generation) {
+    const std::lock_guard lock {exact_mutex};
+    if (!prepared_media_capture || prepared_media_capture->aurora_media_generation != generation) return {};
+    return std::exchange(prepared_media_capture, nullptr);
+  }
+
+  std::unique_ptr<video::encode_session_t> aurora_take_media_encoder(display_t &display) {
+    auto *exact = dynamic_cast<exact_mac_display_t *>(&display);
+    return exact ? std::move(exact->prepared_encoder) : nullptr;
   }
 #endif
 

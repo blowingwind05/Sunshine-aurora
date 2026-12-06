@@ -5,10 +5,17 @@
 #pragma once
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <cstdint>
 #include <functional>
 #include <memory>
 
+namespace video {
+  struct config_t;
+  struct encode_session_t;
+}
+
 namespace platf {
+  struct display_t;
   struct touch_port_t;
   using aurora_capture_lease_check = std::function<bool(CGDirectDisplayID)>;  ///< Proves the current session owns the exact virtual ID.
 
@@ -42,6 +49,7 @@ namespace platf {
   private:
     aurora_capture_target_t() = default;
     friend std::unique_ptr<aurora_capture_target_t> aurora_select_capture_target(CGDirectDisplayID, const aurora_capture_lease_check &);
+    friend bool aurora_activate_media_capture(std::unique_ptr<aurora_capture_target_t> &, const std::shared_ptr<display_t> &);
   };
 
   /**
@@ -60,6 +68,23 @@ namespace platf {
 
   /** @brief Current exact ID after the backend verified its first real sample, or zero. */
   [[nodiscard]] CGDirectDisplayID aurora_capture_target_ready();
+
+  /** @brief Check the active console, pointer and screen capture permissions without requesting any. */
+  bool aurora_media_capture_available();
+
+  /** @brief Build an independent, already encoding candidate while leaving the current capture guard armed. */
+  std::shared_ptr<display_t> aurora_prepare_media_capture(const aurora_capture_target_t *owner, CGDirectDisplayID id,
+    const aurora_capture_lease_check &owns_virtual, const video::config_t &config, std::uint32_t generation,
+    const std::function<std::unique_ptr<video::encode_session_t>(display_t &)> &prepare_encoder);
+
+  /** @brief Publish the prepared guard revision if the old route, candidate, and permission are still current. */
+  bool aurora_activate_media_capture(std::unique_ptr<aurora_capture_target_t> &owner, const std::shared_ptr<display_t> &candidate);
+
+  /** @brief Take the exact capture instance retained at activation, once, for its media generation. */
+  std::shared_ptr<display_t> aurora_take_media_capture(std::uint32_t generation);
+
+  /** @brief Move the already tested VideoToolbox session to the worker that owns the published capture. */
+  std::unique_ptr<video::encode_session_t> aurora_take_media_encoder(display_t &display);
 
   /**
    * @brief Route a converted absolute mouse move without falling back to the primary-display backend.

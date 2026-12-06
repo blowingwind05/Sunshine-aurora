@@ -6,6 +6,7 @@
 
 // standard includes
 #include <chrono>
+#include <functional>
 #include <string_view>
 
 // local includes
@@ -27,6 +28,12 @@ struct AVPacket;
 namespace aurora::video_bitrate {
   class control_t;
 }
+
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+namespace platf {
+  class aurora_capture_target_t;
+}
+#endif
 
 namespace video {
 
@@ -731,6 +738,15 @@ namespace video {
    * @return Effective stream configuration, downgraded to SDR when HDR is unsupported.
    */
   config_t resolve_dynamic_range(const encoder_t &encoder, config_t config);
+
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Whether this build enables the staged VideoToolbox media transition. */
+  bool aurora_macos_can_configure();
+
+  /** @brief Preflight an exact capture and test its VideoToolbox session at the requested mode. */
+  std::shared_ptr<platf::display_t> prepare_macos_media_encoding(const platf::aurora_capture_target_t *owner,
+    const config_t &config, std::uint32_t id, std::uint32_t generation, const std::function<bool(std::uint32_t)> &owns_virtual);
+#endif
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   struct windows_display_encoding;  ///< Validated capture and codec for a Windows physical display switch.

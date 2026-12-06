@@ -223,10 +223,11 @@ namespace aurora::session_display {
       if (state.pending && state.pending->mode.width && !switching && now >= deadline) reject_pending();
     }
 
-    /** @brief Allow the capture worker to observe the target only after the input queue has been frozen. */
-    bool begin(const switch_request &request) {
+    /** @brief Begin after the input queue is frozen and the optional prepared capture has activated successfully. */
+    bool begin(const switch_request &request, const std::function<bool()> &activate = {}) {
       const std::lock_guard lock {mutex};
       if (!taken || switching || state.source_lost || state.pending != request || std::chrono::steady_clock::now() >= deadline) return false;
+      if (activate && !activate()) return false;
       switching = true;
       return true;
     }

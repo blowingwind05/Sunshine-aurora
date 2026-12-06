@@ -11,6 +11,15 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
   return sampleBuffer && CMSampleBufferIsValid(sampleBuffer) && CMSampleBufferGetImageBuffer(sampleBuffer);
 }
 
+@interface SCCapture ()
+- (instancetype)initWithFilter:(SCContentFilter *)filter
+                         width:(int)width
+                        height:(int)height
+                   pixelFormat:(OSType)pixelFormat
+                   showsCursor:(BOOL)showsCursor
+                 frameInterval:(CMTime)frameInterval;
+@end
+
 @implementation SCCapture {
   SCStream *_stream;
   dispatch_semaphore_t _frameSignal;
@@ -24,6 +33,16 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
                            height:(int)height
                         frameRate:(int)frameRate
                       pixelFormat:(OSType)pixelFormat {
+  return [self initWithDisplayID:displayID width:width height:height frameRate:frameRate
+                     pixelFormat:pixelFormat exactCadence:NO];
+}
+
+- (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
+                            width:(int)width
+                           height:(int)height
+                        frameRate:(int)frameRate
+                      pixelFormat:(OSType)pixelFormat
+                     exactCadence:(BOOL)exactCadence {
   dispatch_semaphore_t ready = dispatch_semaphore_create(0);
   __block SCDisplay *target = nil;
   [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
@@ -40,7 +59,8 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
     }];
   if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 || !target) return nil;
   SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-  return [self initWithFilter:filter width:width height:height frameRate:frameRate pixelFormat:pixelFormat showsCursor:NO];
+  const CMTime interval = exactCadence ? CMTimeMake(1, frameRate) : CMTimeMake(9, frameRate * 10);
+  return [self initWithFilter:filter width:width height:height pixelFormat:pixelFormat showsCursor:NO frameInterval:interval];
 }
 
 - (instancetype)initWithFilter:(SCContentFilter *)filter
@@ -49,6 +69,17 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
                      frameRate:(int)frameRate
                    pixelFormat:(OSType)pixelFormat
                    showsCursor:(BOOL)showsCursor {
+  // Keep the upstream phase-lock avoidance for the existing privacy capture.
+  return [self initWithFilter:filter width:width height:height pixelFormat:pixelFormat showsCursor:showsCursor
+                frameInterval:CMTimeMake(9, frameRate * 10)];
+}
+
+- (instancetype)initWithFilter:(SCContentFilter *)filter
+                         width:(int)width
+                        height:(int)height
+                   pixelFormat:(OSType)pixelFormat
+                   showsCursor:(BOOL)showsCursor
+                 frameInterval:(CMTime)frameInterval {
   self = [super init];
   if (self) {
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
@@ -56,11 +87,10 @@ static BOOL isUsableImageSampleBuffer(CMSampleBufferRef sampleBuffer) {
     config.height = height;
     config.pixelFormat = pixelFormat;
     config.showsCursor = showsCursor;
+    config.capturesAudio = NO;
     config.captureResolution = SCCaptureResolutionBest;
     config.preservesAspectRatio = YES;
-    // Upstream #5511 avoids phase locking with WindowServer and gives the
-    // latest-wins slot and VideoToolbox enough surfaces to make progress.
-    config.minimumFrameInterval = CMTimeMake(9, frameRate * 10);
+    config.minimumFrameInterval = frameInterval;
     config.queueDepth = 8;
     _frameSignal = dispatch_semaphore_create(0);
     _stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];

@@ -310,6 +310,47 @@ namespace {
             capture.media_settings().first == display_mode {1280, 720, 30}, "timeout before start retains the old exact route");
   }
 
+  /** @brief Model the Mac handoff of an already prepared capture and encoder to the live workers. */
+  void check_prepared_media_activation() {
+    capture_target capture;
+    capture.enable();
+    capture.set_inventory_source(10);
+    constexpr display_mode mode {1280, 720, 120};
+    constexpr display_mode old_mode {};
+    bool candidate_open = false;
+    unsigned activations = 0;
+    const auto activate = [&] {
+      ++activations;
+      return candidate_open;
+    };
+
+    require(capture.submit(10, mode) == submit_result::pending, "stage media while keeping the old Mac source");
+    const auto first = capture.take_pending();
+    require(first && !capture.begin(*first, activate) && activations == 1 &&
+            capture.media_settings().first == old_mode && capture.video_allowed(10, 0, true),
+            "a stale or broken native candidate leaves the old video configuration active");
+    require(capture.reject_before_capture(*first) && !capture.owns_override() && capture.snapshot().failed == 10,
+            "failed arm restores the normal input route");
+
+    candidate_open = true;
+    require(!capture.begin(*first, activate) && activations == 1, "a discarded candidate can never publish its native guard");
+    require(capture.submit(10, mode) == submit_result::pending, "stage a fresh candidate on the same source");
+    const auto second = capture.take_pending();
+    require(second && second->generation > first->generation && capture.begin(*second, activate) && activations == 2 &&
+            !capture.begin(*second, activate) && activations == 2 && capture.media_settings().first == mode,
+            "activate the current native candidate exactly once");
+    std::uint32_t observed = 0;
+    require(capture.observe_source(10, false, &observed, first->generation) && !observed &&
+            !capture.video_allowed(10, second->generation, true), "drained capture cannot be tagged as the prepared successor");
+    require(capture.observe_source(10, false, &observed, second->generation) &&
+            capture.video_allowed(10, observed, true), "real samples from the adopted capture can establish the barrier");
+    require(!capture.presented(observed, 0, [](display_id) { return true; }), "the private PTS zero probe is never a presentation proof");
+    capture.video_sent(10, observed, 270, true);
+    require(!capture.presented(observed, 269, [](display_id) { return true; }) &&
+            capture.presented(observed, 270, [](display_id id) { return id == 10; }),
+            "confirm only a frame sent using the existing stream's counter");
+  }
+
   /** @brief Exercise the session cap, idempotent replay and confirmed lease removal. */
   void check_lease_capacity() {
     fake_backend driver;
@@ -388,6 +429,7 @@ int main() {
   check_encoder_preflight_rejection();
   check_service_display_handoff();
   check_media_configure();
+  check_prepared_media_activation();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};

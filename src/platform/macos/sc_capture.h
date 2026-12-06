@@ -22,6 +22,13 @@
                            height:(int)height
                         frameRate:(int)frameRate
                       pixelFormat:(OSType)pixelFormat;
+/** @brief Open the exact display with an explicit upper bound on update frequency. */
+- (instancetype)initWithDisplayID:(CGDirectDisplayID)displayID
+                            width:(int)width
+                           height:(int)height
+                        frameRate:(int)frameRate
+                      pixelFormat:(OSType)pixelFormat
+                     exactCadence:(BOOL)exactCadence;
 - (BOOL)start;
 /** @brief Start capture with a caller-supplied timeout in nanoseconds. */
 - (BOOL)startWithin:(int64_t)timeout_ns;

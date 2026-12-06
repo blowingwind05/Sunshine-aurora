@@ -1,12 +1,16 @@
 # macos specific target definitions
 
 option(AURORA_MACOS_PRIVACY_PREVIEW "Enable Aurora's experimental macOS privacy curtain" OFF)
+option(AURORA_MACOS_MEDIA_CONFIGURE "Advertise Aurora's staged macOS media reconfiguration for native validation" OFF)
 if(AURORA_SUNSHINE_HOST)
     find_library(SCREEN_CAPTURE_KIT_LIBRARY ScreenCaptureKit REQUIRED)
     set(aurora_screen_capture_source "${CMAKE_SOURCE_DIR}/src/platform/macos/sc_capture.mm")
     target_sources(${sunshine_engine_target} PRIVATE "${aurora_screen_capture_source}")
     set_source_files_properties("${aurora_screen_capture_source}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(${sunshine_engine_target} ${SCREEN_CAPTURE_KIT_LIBRARY})
+    if(AURORA_MACOS_MEDIA_CONFIGURE)
+        target_compile_definitions(${sunshine_engine_target} PRIVATE AURORA_MACOS_MEDIA_CONFIGURE=1)
+    endif()
 endif()
 if(AURORA_MACOS_PRIVACY_PREVIEW)
     if(NOT AURORA_SUNSHINE_HOST)

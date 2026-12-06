@@ -1698,7 +1698,8 @@ namespace video {
 
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Bind a converted real Mac frame to the session and its current encoder. */
-  bool observe_capture_source(encode_session_t &encoder, const platf::img_t &img, std::int64_t pts, void *channel_data) {
+  bool observe_capture_source(encode_session_t &encoder, const platf::img_t &img, std::int64_t pts, void *channel_data,
+                              std::uint32_t media_generation = 0) {
     if (!channel_data) {
       return false;
     }
@@ -1708,7 +1709,7 @@ namespace video {
     auto &session = *static_cast<stream::session_t *>(channel_data);
     const bool ordinary = frame && frame->ordinary_display_source;
     std::uint32_t generation = 0;
-    if (!stream::session::aurora_display_capture(session).observe_source(id, ordinary, &generation)) {
+    if (!stream::session::aurora_display_capture(session).observe_source(id, ordinary, &generation, media_generation)) {
       return false;
     }
     if (encoder.display_source.observe(id, pts, ordinary, generation) && generation) {
@@ -2143,6 +2144,13 @@ namespace video {
 
               // Refresh display names since a display removal might have caused the reinitialization
               auto capture_type = encoder.platform_formats->dev_type;
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+              if (!collect_capture_contexts()) return;
+              if (auto prepared = platf::aurora_take_media_capture(capture_settings(capture_ctxs.front()).second)) {
+                disp = std::move(prepared);
+                break;
+              }
+#endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
               if (!collect_capture_contexts()) return;
               if (first_frame.expired(first_frame_t::clock::now())) {
@@ -2796,6 +2804,41 @@ namespace video {
     return nullptr;
   }
 
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+  std::unique_ptr<platf::encode_device_t> make_encode_device(platf::display_t &disp, const encoder_t &encoder, const config_t &config);
+
+  bool aurora_macos_can_configure() {
+  #ifdef AURORA_MACOS_MEDIA_CONFIGURE
+    return aurora_uses_videotoolbox() && platf::aurora_media_capture_available();
+  #else
+    return false;
+  #endif
+  }
+
+  std::shared_ptr<platf::display_t> prepare_macos_media_encoding(const platf::aurora_capture_target_t *owner,
+    const config_t &config, std::uint32_t id, std::uint32_t generation, const std::function<bool(std::uint32_t)> &owns_virtual) {
+    if (!aurora_macos_can_configure() || config.dynamicRange || config.chromaSamplingType) return {};
+    return platf::aurora_prepare_media_capture(owner, id, owns_virtual, config, generation,
+      [&](platf::display_t &display) -> std::unique_ptr<encode_session_t> {
+        auto device = make_encode_device(display, videotoolbox, config);
+        if (!device) return {};
+        auto encoder = make_encode_session(&display, videotoolbox, config, display.width, display.height, std::move(device));
+        auto frame = display.alloc_img();
+        if (!encoder || !frame || display.dummy_img(frame.get()) || encoder->convert(*frame)) return {};
+        // PTS zero remains local. The real stream's frame counter starts at one or higher.
+        auto probe_mail = std::make_shared<safe::mail_raw_t>();
+        auto probe_packets = probe_mail->queue<packet_t>("aurora-macos-media-probe");
+        encoder->request_idr_frame();
+        if (encode(0, *encoder, probe_packets, nullptr, {})) return {};
+        const auto packet = probe_packets->pop(0ms);
+        if (!packet || !packet->is_idr() || !packet->data_size() || packet->frame_index() != 0 ||
+            probe_packets->peek()) return {};
+        encoder->request_normal_frame();
+        return encoder;
+      });
+  }
+#endif
+
   /**
    * @brief Run one encode loop for a display capture stream.
    *
@@ -2809,6 +2852,7 @@ namespace video {
    * @param encoder Selected encoder.
    * @param channel_data Opaque channel data passed to packets.
    * @param bitrate Optional per-session request mailbox.
+   * @param session Optional VideoToolbox encoder preflighted against the new capture.
    * @return False if the encoder failed to start or encode.
    */
   bool encode_run(
@@ -2821,7 +2865,8 @@ namespace video {
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
     void *channel_data,
-    [[maybe_unused]] aurora::video_bitrate::control_t *bitrate
+    [[maybe_unused]] aurora::video_bitrate::control_t *bitrate,
+    std::unique_ptr<encode_session_t> session = {}
   ) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     if (bitrate) {
@@ -2830,7 +2875,7 @@ namespace video {
       }
     }
 #endif
-    auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
+    if (!session) session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
       return false;
     }
@@ -2944,7 +2989,8 @@ namespace video {
             return false;
           }
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
-          if (config.aurora_session_display_fixed && !observe_capture_source(*session, *img, frame_nr, channel_data)) {
+          if (config.aurora_session_display_fixed &&
+              !observe_capture_source(*session, *img, frame_nr, channel_data, disp->aurora_media_generation)) {
             shutdown_event->raise(true);
             return false;
           }
@@ -3476,6 +3522,7 @@ namespace video {
 
       const auto *encoder = ref->encoder_p;
       auto encoder_config = config;
+      std::unique_ptr<encode_session_t> prepared_encoder;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       std::shared_ptr<const encoder_t> verified_encoder;
       const bool service = aurora::host_service::active();
@@ -3511,10 +3558,18 @@ namespace video {
           encoder = verified_encoder.get();
         }
       }
+#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+      const auto [capture_config, mode_generation] = capture_settings(capture_ctx);
+      if (display->aurora_media_generation != mode_generation) {
+        std::this_thread::sleep_for(20ms);
+        continue;
+      }
+      encoder_config = capture_config;
+      prepared_encoder = platf::aurora_take_media_encoder(*display);
 #endif
 
-      auto encode_device = make_encode_device(*display, *encoder, encoder_config);
-      if (!encode_device) {
+      auto encode_device = prepared_encoder ? nullptr : make_encode_device(*display, *encoder, encoder_config);
+      if (!encode_device && !prepared_encoder) {
         if (!aurora::host_service::active()) return;
 
         // A desktop change can invalidate the encoder's display before the
@@ -3529,7 +3584,7 @@ namespace video {
 
       // Update client with our current HDR display state
       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
-      if (colorspace_is_hdr(encode_device->colorspace)) {
+      if (encode_device && colorspace_is_hdr(encode_device->colorspace)) {
         if (display->get_hdr_metadata(hdr_info->metadata)) {
           hdr_info->enabled = true;
         } else {
@@ -3548,13 +3603,16 @@ namespace video {
         ref->reinit_event,
         *encoder,
         channel_data,
-        bitrate
+        bitrate,
+        std::move(prepared_encoder)
       );
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       if (!encoded && !service && aurora::session_display::windows_capture_target() && !ref->reinit_event.peek()) {
         BOOST_LOG(error) << "Aurora could not keep the negotiated encoder on the current display; ending its video stream";
         return;
       }
+#elif defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+      if (!encoded && display->aurora_media_generation && !ref->reinit_event.peek()) return;
 #endif
     }
   }

@@ -2417,6 +2417,8 @@ namespace stream {
       const std::shared_ptr<const aurora::session_display::lease> &lease
 #if defined(_WIN32)
       , std::shared_ptr<video::windows_display_encoding> prepared, std::uint64_t desktop_epoch
+#else
+      , const std::shared_ptr<platf::display_t> &prepared
 #endif
     ) {
       if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
@@ -2445,6 +2447,16 @@ namespace stream {
       if (!video::activate_windows_display_encoding(request.id, std::move(prepared))) return false;
       session.owns_windows_capture = true;
 #else
+      if (request.mode.width) {
+        if (!capture.begin(request, [&] {
+              return (!lease || (lease->id() == request.id && lease->ready())) &&
+                     platf::aurora_activate_media_capture(session.display_guard, prepared);
+            })) {
+          return capture.reject_before_capture(request) || capture.snapshot().pending != request;
+        }
+        // Publishing the new native revision wakes the old capture's reinit path.
+        return true;
+      }
       if (!capture.begin(request)) return false;
       std::function<bool(std::uint32_t)> owns;
       if (lease) {
@@ -2484,6 +2496,8 @@ namespace stream {
       }, desktop_epoch);
 #else
       if (!session.display_guard) return false;
+      const auto media = session.display_control.capture.snapshot().pending;
+      if (media && media->mode.width && !platf::aurora_media_capture_available()) return false;
       return session.display_control.capture.presented(generation, frame, [&](auto id) {
         return platf::aurora_capture_target_ready() == id && session.display_guard->enable_absolute_input(id);
       });
@@ -2517,6 +2531,7 @@ namespace stream {
       if (command.action == displays::operation::create && !command.mode.width) command.mode = mode;
       const auto &backend = displays::windows_backend();
 #else
+      can_configure = session.display_switch_opt_in && video::aurora_macos_can_configure();
       const auto &backend = displays::mac_backend();
 #endif
       auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode, can_configure);
@@ -2534,10 +2549,22 @@ namespace stream {
       const auto pending = session.display_control.capture.take_pending();
       if (pending) {
         const auto lease = session.display_control.lease_for(pending->id);
+        const bool configuring = pending->mode.width != 0;
+        const auto reject_preflight = [&]() {
+          const bool preserved = session.display_control.capture.reject_before_capture(*pending);
+          if (!authorized()) return displays::result {displays::status::denied};
+          if (!preserved) return displays::result {displays::status::unavailable};
+          auto rejected = session.display_control.apply({displays::operation::list}, backend, authorized,
+                                                       session.display_switch_opt_in, mode, can_configure);
+          if (rejected.state == displays::status::ok) {
+            rejected.state = configuring ? displays::status::mode_unavailable : displays::status::unavailable;
+            rejected.affected = pending->id;
+          }
+          return rejected;
+        };
 #if defined(_WIN32)
         std::shared_ptr<video::windows_display_encoding> prepared;
         const auto target = std::ranges::find(reply.displays, pending->id, &displays::display::id);
-        const bool configuring = pending->mode.width != 0;
         if (configuring || (!lease && (target == reply.displays.end() || (!target->virtual_output && !target->owned_virtual)))) {
           auto config = video;
           const auto requested = configuring ? pending->mode : mode;
@@ -2549,32 +2576,38 @@ namespace stream {
             if (const auto bitrate = session.video.bitrate->resume_target(); bitrate > 0) config.bitrate = bitrate;
           }
           prepared = video::prepare_windows_display_encoding(config, reply.active, pending->id, configuring);
-          if (!prepared || session.display_control.capture.expired() || !authorized()) {
-            const bool preserved = session.display_control.capture.reject_before_capture(*pending);
-            if (!authorized()) return displays::result {displays::status::denied};
-            if (!preserved) return displays::result {displays::status::unavailable};
-            auto rejected = session.display_control.apply({displays::operation::list}, backend, authorized,
-                                                        session.display_switch_opt_in, mode, can_configure);
-            if (rejected.state == displays::status::ok) {
-              rejected.state = configuring ? displays::status::mode_unavailable : displays::status::unavailable;
-              rejected.affected = pending->id;
-            }
-            return rejected;
-          }
+          if (!prepared || session.display_control.capture.expired() || !authorized()) return reject_preflight();
         }
         auto start = [&session, pending, lease, desktop_epoch, prepared = std::move(prepared)]() mutable {
           if (!start_display_switch(session, *pending, lease, std::move(prepared), desktop_epoch)) stop(session);
           return session.display_control.capture.snapshot().pending == pending;
         };
 #else
-        auto start = [&session, pending, lease] {
-          if (!start_display_switch(session, *pending, lease)) stop(session);
+        std::shared_ptr<platf::display_t> prepared;
+        if (configuring) {
+          auto config = video;
+          config.width = pending->mode.width;
+          config.height = pending->mode.height;
+          config.framerate = pending->mode.fps;
+          config.framerateX100 = 0;
+          const platf::aurora_capture_target_t *owner;
+          {
+            const std::lock_guard lock {session.display_guard_mutex};
+            owner = session.display_guard.get();
+          }
+          platf::aurora_capture_lease_check owns;
+          if (lease) owns = [lease](std::uint32_t id) { return lease->id() == id && lease->ready(); };
+          prepared = video::prepare_macos_media_encoding(owner, config, pending->id, pending->generation, owns);
+          if (!prepared || session.display_control.capture.expired() || !authorized()) return reject_preflight();
+        }
+        auto start = [&session, pending, lease, prepared = std::move(prepared)] {
+          if (!start_display_switch(session, *pending, lease, prepared)) stop(session);
           return session.display_control.capture.snapshot().pending == pending;
         };
 #endif
         if (!input::enqueue_display_switch(session.input, pending->generation, std::move(start), [&session](std::uint32_t generation, std::uint32_t frame) {
               return display_presented(session, generation, frame);
-            })) {
+            }, !configuring)) {
           const bool current = authorized();
           stop(session);
           return displays::result {current ? displays::status::unavailable : displays::status::denied};
