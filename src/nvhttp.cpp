@@ -2452,11 +2452,17 @@ namespace nvhttp {
       {"activeDisplayId", result.active ? nlohmann::json(result.active) : nlohmann::json(nullptr)},
       {"canCreate", result.can_create},
       {"canSelect", result.can_select},
+      {"canConfigure", result.can_configure},
       {"displays", nlohmann::json::array()}
     };
     if (result.pending) body["pendingDisplayId"] = result.pending;
     if (result.generation) body["switchGeneration"] = result.generation;
     if (result.first_frame) body["firstFrame"] = *result.first_frame;
+    if (result.video_mode.width) {
+      body["videoWidth"] = result.video_mode.width;
+      body["videoHeight"] = result.video_mode.height;
+      body["videoFps"] = result.video_mode.fps;
+    }
     if (result.failed) body["failedDisplayId"] = result.failed;
     if (result.affected) body["displayId"] = result.affected;
     for (const auto &target : result.displays) {

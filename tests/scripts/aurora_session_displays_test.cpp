@@ -215,6 +215,101 @@ namespace {
             "the new epoch cannot append frames to the earlier presentation proof");
   }
 
+  /** @brief Exercise media mode negotiation, old samples, and a locked desktop during a same-output handoff. */
+  void check_media_configure() {
+    fake_backend driver;
+    driver.primary_refresh = 143.856;
+    controller session;
+    auto &capture = session.capture;
+    capture.enable();
+    capture.set_inventory_source(10);
+    constexpr display_mode initial {1920, 1080, 60};
+    constexpr display_mode target {1280, 720, 144};
+    constexpr command configure {operation::configure, 10, target};
+    constexpr command list {operation::list};
+    bool authorized = true;
+    const auto run = [&](command request, bool supported = true) {
+      return session.apply(request, driver, [&] { return authorized; }, true, initial, supported);
+    };
+
+    require(!run(list, false).can_configure && run(configure, false).state == status::switch_unavailable,
+      "unsupported hosts and clients do not advertise the media capability");
+    require(run(list).can_configure && run({operation::configure, 20, target}).state == status::not_found,
+      "change only the currently streamed output");
+    driver.primary_refresh = 60;
+    require(run(configure).state == status::mode_unavailable && !capture.snapshot().pending,
+      "do not stage a requested cadence exceeding the current source");
+    driver.primary_refresh = 143.856;
+    authorized = false;
+    require(run(configure).state == status::denied && !capture.snapshot().pending,
+      "a revoked request cannot stage encoder work");
+    authorized = true;
+    const auto unchanged = run({operation::configure, 10, initial});
+    require(unchanged.state == status::ok && unchanged.video_mode == initial && !unchanged.pending,
+      "current starting mode can be acknowledged without scheduling capture");
+
+    const auto queued = run(configure);
+    require(queued.state == status::pending && queued.active == 10 && queued.pending == 10 &&
+            queued.generation && !queued.first_frame && !queued.video_mode.width, "keep standard pending reply for a same-ID switch");
+    require(run(configure).generation == queued.generation &&
+            run({operation::configure, 10, {1280, 720, 120}}).state == status::busy &&
+            run({operation::select, 10}).state == status::busy, "only identical requests coalesce");
+    const auto rejected = capture.take_pending();
+    require(rejected && capture.reject_before_capture(*rejected) && capture.media_settings().first == display_mode {} &&
+            !capture.owns_override(), "a failed probe leaves capture and input at the old mode");
+
+    require(run(configure).generation > queued.generation, "retry gets a new generation");
+    const auto change = capture.take_pending();
+    require(change && capture.begin(*change) && capture.media_settings() == std::pair {target, change->generation},
+      "apply dimensions and cadence together when starting capture");
+    std::uint32_t observed = 0;
+    constexpr auto ordinary = 11u;
+    constexpr auto locked = 12u;
+    constexpr auto restored = 13u;
+    require(capture.observe_source(10, false, &observed, rejected->generation) && !observed &&
+            !capture.video_allowed(10, change->generation, true, ordinary),
+      "an IDR from the old capture of the same output cannot be attributed to the new mode");
+    require(capture.observe_source(10, false, &observed, change->generation) && observed == change->generation,
+      "only a newly configured capture supplies the target generation");
+    capture.video_sent(10, observed, 42, false, ordinary);
+    require(!run(list).first_frame, "a repeated frame or interframe cannot establish the new mode");
+    capture.video_sent(10, observed, 43, true, ordinary);
+    require(run(list).first_frame == 43 && !run(list).video_mode.width, "firstFrame is provisional until presentation");
+    require(capture.video_allowed(10, 0, true, locked, true) &&
+            !capture.video_allowed(10, observed, true, locked, true) &&
+            capture.media_settings(false).first == display_mode {}, "locked capture retains the confirmed mode");
+    const auto input = [](display_id id) { return id == 10; };
+    require(!capture.presented(observed, 43, input, locked) && !capture.presented(observed, 43, input, restored),
+      "presentation cannot reuse the old desktop epoch");
+    require(!capture.video_allowed(10, observed, false, restored) && capture.video_allowed(10, observed, true, restored),
+      "resume the pending target only on a real ordinary IDR in the restored epoch");
+    capture.video_sent(10, observed, 44, true, restored);
+    require(run(list).first_frame == 44 && !capture.presented(observed, 43, input, restored) &&
+            capture.presented(observed, 44, input, restored), "the restored desktop needs a newly sent frame proof");
+    const auto confirmed = run(list);
+    require(!confirmed.pending && confirmed.active == 10 && confirmed.video_mode == target &&
+            capture.media_settings(false).first == target && driver.creations == 0 && driver.closes == 0,
+      "commit the encoding mode without changing the source or its leases");
+    require(run(configure).state == status::ok && !capture.take_pending(), "a confirmed mode is idempotent");
+    std::uint32_t frame = 44;
+    for (const auto mode : {display_mode {1920, 1080, 120}, initial, display_mode {1280, 720, 30}}) {
+      require(run({operation::configure, 10, mode}).state == status::pending, "stage another encoding mode on the same output");
+      const auto next = capture.take_pending();
+      require(next && next->generation > observed && capture.begin(*next) &&
+              capture.observe_source(10, false, &observed, next->generation) &&
+              capture.media_settings() == std::pair {mode, next->generation}, "apply a fresh capture and encoder generation");
+      capture.video_sent(10, observed, ++frame, true, restored);
+      require(capture.presented(observed, frame, input, restored) && run(list).video_mode == mode, "confirm successive modes");
+    }
+    require(run({operation::configure, 10, initial}).state == status::pending &&
+            capture.expired(std::chrono::steady_clock::now() + std::chrono::seconds {20}) &&
+            capture.media_settings().first == display_mode {1280, 720, 30},
+      "queued work has a deadline and leaves the confirmed mode intact");
+    capture.expire_queued_media(std::chrono::steady_clock::now() + std::chrono::seconds {20});
+    require(!capture.snapshot().pending && capture.snapshot().failed == 10 && capture.owns_override() &&
+            capture.media_settings().first == display_mode {1280, 720, 30}, "timeout before start retains the old exact route");
+  }
+
   /** @brief Exercise the session cap, idempotent replay and confirmed lease removal. */
   void check_lease_capacity() {
     fake_backend driver;
@@ -265,6 +360,11 @@ int main() {
     "a legacy create follows the active host mode and has no request token");
   require(parse("operation=create&fps=60&height=1080&width=1920").has_value(), "unordered create");
   require(parse("operation=select&id=4294967295").has_value(), "full Quartz ID");
+  for (const auto rate : {30, 60, 120, 144}) {
+    const auto change = parse("operation=configure&width=1920&height=1080&id=10&fps=" + std::to_string(rate));
+    require(change && change->action == configure && change->id == 10 &&
+            change->mode == display_mode {1920, 1080, static_cast<unsigned>(rate)}, "four nominal media rates parse");
+  }
   const auto max_request = parse("operation=create&request=4294967295");
   require(max_request && max_request->create_request == 4294967295u && max_request->mode == display_mode {}, "full uint32 create request");
   for (auto invalid : {"", "operation=list&id=1", "operation=select&id=0", "operation=select&id=4294967296",
@@ -273,13 +373,21 @@ int main() {
                        "operation=remove&id=%31", "operation=create&id=10", "operation=list&", "operation=select&id=+4", "operation=get",
                        "operation=create&request=0", "operation=create&request=-1", "operation=create&request=4294967296",
                        "operation=create&request=41&request=42", "operation=list&request=41",
-                       "operation=select&id=100&request=41", "operation=remove&id=100&request=41"}) {
+                       "operation=select&id=100&request=41", "operation=remove&id=100&request=41",
+                       "operation=configure&id=10&width=1920&height=1080&fps=59",
+                       "operation=configure&id=10&width=1921&height=1080&fps=60",
+                       "operation=configure&id=10&width=1920&height=4322&fps=60",
+                       "operation=configure&id=10&width=1920&fps=60",
+                       "operation=configure&width=1920&height=1080&fps=60",
+                       "operation=configure&id=10&width=1920&height=1080&fps=60&fps=144",
+                       "operation=configure&id=10&width=1920&height=1080&fps=60&request=4"}) {
     require(!parse(invalid), invalid);
   }
   check_create_requests();
   check_lease_capacity();
   check_encoder_preflight_rejection();
   check_service_display_handoff();
+  check_media_configure();
 
   constexpr command create_1080 {create, 0, {1920, 1080, 60}};
   constexpr command to_primary {select, 10};

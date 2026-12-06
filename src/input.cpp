@@ -2437,19 +2437,27 @@ namespace input {
   }
 
   bool enqueue_display_switch(const std::shared_ptr<input_t> &input, std::uint32_t generation,
-                              std::function<void()> on_paused, display_barrier_validator_t validate_barrier) {
+                              std::function<bool()> on_paused, display_barrier_validator_t validate_barrier) {
     if (!input || !generation || !on_paused || !validate_barrier) {
       return false;
     }
     enqueue_input_entry(input, ordered_input_work {
       [generation, on_paused = std::move(on_paused), validate_barrier = std::move(validate_barrier)](const auto &input) {
+        auto previous = input->pointer_gate;
         if (!input->pointer_gate.begin(generation)) {
           return;
         }
         input->display_validator = {};
-        release_display_pointer(*input, true);
-        on_paused();
-        input->display_validator = validate_barrier;
+        release_display_pointer(*input, true, false);
+        auto port = std::exchange(input->touch_port, {});
+        const auto pending_port = input->touch_port_event->try_pop();
+        if (on_paused()) {
+          input->display_validator = validate_barrier;
+        } else {
+          previous.did_position(false);
+          input->pointer_gate = previous;
+          input->touch_port = pending_port ? *pending_port : port;
+        }
       }
     });
     return true;

@@ -686,7 +686,34 @@ namespace video {
   struct capture_ctx_t {
     img_event_t images;  ///< Queue of captured images waiting for encode.
     config_t config;  ///< Stream or encoder configuration captured for the worker.
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    std::shared_ptr<aurora::session_display::capture_target> display_control;  ///< Source and media request state for this stream.
+#endif
   };
+
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+  /** @brief Apply the requested video mode without changing codec, color, or transport configuration. */
+  config_t with_media_mode(config_t config, const aurora::session_display::display_mode &mode) {
+    if (mode.width) {
+      config.width = mode.width;
+      config.height = mode.height;
+      config.framerate = mode.fps;
+      config.framerateX100 = 0;
+    }
+    return config;
+  }
+#endif
+
+  /** @brief Pair capture parameters with the generation they actually configure. */
+  std::pair<config_t, std::uint32_t> capture_settings(const capture_ctx_t &ctx, [[maybe_unused]] bool ordinary = true) {
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    if (ctx.display_control) {
+      const auto [mode, generation] = ctx.display_control->media_settings(ordinary);
+      return {with_media_mode(ctx.config, mode), generation};
+    }
+#endif
+    return {ctx.config, 0};
+  }
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Exact output and mode accepted by a local encoder probe for this session. */
@@ -1706,7 +1733,7 @@ namespace video {
     if (target != display.aurora_display_id || !channel_data) return true;
     auto &session = *static_cast<stream::session_t *>(channel_data);
     std::uint32_t generation = 0;
-    if (!stream::session::aurora_display_capture(session).observe_source(target, false, &generation)) return false;
+    if (!stream::session::aurora_display_capture(session).observe_source(target, false, &generation, display.aurora_media_generation)) return false;
     if (encoder.display_source.observe(target, pts, false, generation) && generation) encoder.request_idr_frame();
     return true;
   }
@@ -1759,6 +1786,12 @@ namespace video {
     const auto device_type = encoder.platform_formats->dev_type;
     const bool service = aurora::host_service::active();
     std::shared_ptr<platf::display_t> disp;
+    /** @brief Mark a newly opened capture with precisely the mode used to open it. */
+    const auto stamp_capture = []([[maybe_unused]] const std::shared_ptr<platf::display_t> &display, [[maybe_unused]] std::uint32_t generation) {
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+      if (display) display->aurora_media_generation = generation;
+#endif
+    };
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     bool startup_wake_pending = true;
     using first_frame_t = display_device::aurora_first_frame_recovery;
@@ -1786,7 +1819,12 @@ namespace video {
         const auto &plan = *windows_display_plan;
         if (plan && plan->target == exact) type = plan->encoder->platform_formats->dev_type;
       }
-      const auto &config = capture_ctxs.front().config;
+      const auto [config, mode_generation] = capture_settings(capture_ctxs.front(), desktop.kind == desktop_kind::Ordinary);
+      const auto open = [&](const std::string &name) {
+        auto candidate = platf::display(type, name, config);
+        stamp_capture(candidate, mode_generation);
+        return candidate;
+      };
       const auto current = [&] {
         return windows_capture_target() == exact &&
                aurora::host_service::same_desktop(desktop.epoch, aurora::host_service::desktop_generation());
@@ -1799,12 +1837,12 @@ namespace video {
         });
         // Winlogon presents its sign-in controls on the active primary output.
         if (primary != devices.end() && current()) {
-          auto candidate = platf::display(type, primary->m_display_name, config);
+          auto candidate = open(primary->m_display_name);
           if (candidate && current()) return candidate;
         }
       }
       if (const auto name = windows_capture_name(exact)) {
-        auto candidate = platf::display(type, *name, config);
+        auto candidate = open(*name);
         if (candidate && candidate->aurora_display_id == exact && current()) return candidate;
       }
       // An ordinary desktop must reopen the selected output. Only a confirmed
@@ -1812,7 +1850,7 @@ namespace video {
       if (desktop.kind == desktop_kind::Locked && current()) {
         for (const auto &name : platf::display_names(type)) {
           if (!current()) break;
-          auto candidate = platf::display(type, name, config);
+          auto candidate = open(name);
           if (candidate && current()) return candidate;
         }
       }
@@ -1845,7 +1883,9 @@ namespace video {
           const bool require_fresh = false;
 #endif
           if (refresh_displays(device_type, display_names, display_p, false, require_fresh)) {
-            disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
+            const auto [config, mode_generation] = capture_settings(capture_ctxs.front());
+            disp = platf::display(device_type, display_names[display_p], config);
+            stamp_capture(disp, mode_generation);
             if (disp && !exact_capture_changed(*disp)) return;
             disp.reset();
           }
@@ -1858,7 +1898,9 @@ namespace video {
     if (retry_startup) {
       open_capture();
     } else if (refresh_displays(device_type, display_names, display_p)) {
-      disp = platf::display(device_type, display_names[display_p], capture_ctxs.front().config);
+      const auto [config, mode_generation] = capture_settings(capture_ctxs.front());
+      disp = platf::display(device_type, display_names[display_p], config);
+      stamp_capture(disp, mode_generation);
     }
     if (!disp) {
       return;
@@ -2003,7 +2045,13 @@ namespace video {
 #else
           constexpr bool locked_selection = false;
 #endif
-          if (!locked_selection && (exact_capture_changed(*disp) ||
+          bool media_changed = false;
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+          if (!capture_ctxs.empty()) {
+            media_changed = capture_settings(capture_ctxs.front()).second != disp->aurora_media_generation;
+          }
+#endif
+          if (!locked_selection && (media_changed || exact_capture_changed(*disp) ||
               !std::ranges::any_of(capture_ctxs, [](const auto &ctx) { return holds_capture_display(ctx.config); }))) {
             artificial_reinit = true;
             return false;
@@ -2059,7 +2107,7 @@ namespace video {
             // display_wp is modified in this thread only
             // Wait for the other shared_ptr's of display to be destroyed.
             // New displays will only be created in this thread.
-            while (display_wp->use_count() != 1) {
+            do {
               // Free images that weren't consumed by the encoders. These can reference the display and prevent
               // the ref count from reaching 1. We do this here rather than on the encoder thread to avoid race
               // conditions where the encoding loop might free a good frame after reinitializing if we capture
@@ -2076,8 +2124,8 @@ namespace video {
                 ++capture_ctx;
               });
 
-              std::this_thread::sleep_for(20ms);
-            }
+              if (display_wp->use_count() != 1) std::this_thread::sleep_for(20ms);
+            } while (display_wp->use_count() != 1);
 
             if (service) {
               disp.reset();
@@ -2110,7 +2158,10 @@ namespace video {
                   disp = std::exchange(plan->display, nullptr);
                 }
               }
-              if (disp) break;
+              if (disp) {
+                stamp_capture(disp, capture_settings(capture_ctxs.front()).second);
+                break;
+              }
 #else
               const bool require_fresh = false;
 #endif
@@ -2130,7 +2181,10 @@ namespace video {
               }
 
               // reset_display() will sleep between retries
-              reset_display(disp, capture_type, display_names[display_p], capture_ctxs.front().config);
+              if (capture_ctxs.empty()) return;
+              const auto [config, mode_generation] = capture_settings(capture_ctxs.front());
+              reset_display(disp, capture_type, display_names[display_p], config);
+              stamp_capture(disp, mode_generation);
               if (disp) {
                 break;
               }
@@ -2800,6 +2854,11 @@ namespace video {
 
     // set max frame time based on client-requested target framerate.
     double minimum_fps_target = (config::video.minimum_fps_target > 0.0) ? config::video.minimum_fps_target : (config.framerate / 2);
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    if (disp->aurora_media_generation) {
+      minimum_fps_target = std::min(minimum_fps_target, static_cast<double>(config.framerate));
+    }
+#endif
     std::chrono::duration<double, std::milli> max_frametime {1000.0 / minimum_fps_target};
     BOOST_LOG(info) << "Minimum FPS target set to ~"sv << minimum_fps_target << "fps ("sv << max_frametime.count() << "ms)"sv;
 
@@ -3378,7 +3437,13 @@ namespace video {
       return;
     }
 
-    ref->capture_ctx_queue->raise(capture_ctx_t {images, config});
+    capture_ctx_t capture_ctx {images, config};
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    if (channel_data) {
+      capture_ctx.display_control = stream::session::aurora_display_capture_handle(*static_cast<stream::session_t *>(channel_data));
+    }
+#endif
+    ref->capture_ctx_queue->raise(capture_ctx);
 
     if (!ref->capture_ctx_queue->running()) {
       return;
@@ -3410,11 +3475,19 @@ namespace video {
       }
 
       const auto *encoder = ref->encoder_p;
+      auto encoder_config = config;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
       std::shared_ptr<const encoder_t> verified_encoder;
       const bool service = aurora::host_service::active();
-      if (!service ||
-          aurora::session_display::current_service_capture_desktop().kind == aurora::host_service::desktop_kind::Ordinary) {
+      const bool ordinary = !service ||
+          aurora::session_display::current_service_capture_desktop().kind == aurora::host_service::desktop_kind::Ordinary;
+      const auto [capture_config, mode_generation] = capture_settings(capture_ctx, ordinary);
+      if (display->aurora_media_generation != mode_generation) {
+        std::this_thread::sleep_for(20ms);
+        continue;
+      }
+      encoder_config = capture_config;
+      if (ordinary) {
         std::uint32_t target;
         bool expected_hdr = false;
         {
@@ -3431,7 +3504,7 @@ namespace video {
           continue;
         }
         if (verified_encoder) {
-          if (expected_hdr != (config.dynamicRange && display->is_hdr())) {
+          if (expected_hdr != (encoder_config.dynamicRange && display->is_hdr())) {
             BOOST_LOG(error) << "Aurora exact display HDR mode changed before the encoder could start";
             return;
           }
@@ -3440,7 +3513,7 @@ namespace video {
       }
 #endif
 
-      auto encode_device = make_encode_device(*display, *encoder, config);
+      auto encode_device = make_encode_device(*display, *encoder, encoder_config);
       if (!encode_device) {
         if (!aurora::host_service::active()) return;
 
@@ -3452,7 +3525,7 @@ namespace video {
       }
 
       // absolute mouse coordinates require that the dimensions of the screen are known
-      touch_port_event->raise(make_port(display.get(), config, channel_data));
+      touch_port_event->raise(make_port(display.get(), encoder_config, channel_data));
 
       // Update client with our current HDR display state
       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);
@@ -3469,7 +3542,7 @@ namespace video {
         frame_nr,
         mail,
         images,
-        config,
+        encoder_config,
         display,
         std::move(encode_device),
         ref->reinit_event,
@@ -3660,8 +3733,18 @@ namespace video {
     return {};
   }
 
+  bool windows_can_configure(std::uint32_t active) {
+    if (!active) return false;
+    auto ref = capture_thread_async.ref();
+    if (!ref) return false;
+    const auto lock = ref->windows_display_plan.lock();
+    const auto &plan = *ref->windows_display_plan;
+    const auto *encoder = plan && plan->target == active ? plan->encoder.get() : ref->encoder_p;
+    return encoder->name == nvenc.name;
+  }
+
   std::shared_ptr<windows_display_encoding> prepare_windows_display_encoding(config_t config, std::uint32_t previous,
-                                                                           std::uint32_t target) {
+                                                                           std::uint32_t target, bool same_encoder) {
     const bool service = aurora::host_service::active();
     const auto desktop = service ? aurora::session_display::current_service_capture_desktop()
                                  : aurora::session_display::service_capture_desktop {};
@@ -3676,7 +3759,6 @@ namespace video {
     if (!current || !previous || current->aurora_display_id != previous) return {};
     config = resolve_dynamic_range(*ref->encoder_p, config);
     const auto was_hdr = config.dynamicRange && current->is_hdr();
-    current.reset();
 
     std::shared_ptr<const encoder_t> current_encoder;
     {
@@ -3706,6 +3788,16 @@ namespace video {
       }
       return {};
     };
+    if (same_encoder) {
+      if (previous != target || preferred->name != nvenc.name || !current_desktop()) return {};
+      auto plan = verify(*preferred, current);
+      if (!plan || !current_desktop()) return {};
+      // The live capture stays owned by the running worker. It will reopen the
+      // same output with the new cadence after the input generation begins.
+      plan->display.reset();
+      return plan;
+    }
+    current.reset();
     const auto try_software = [&](const encoder_t &candidate) -> std::shared_ptr<windows_display_encoding> {
       // Software encoding requires RAM capture and the exact linked FFmpeg codec.
       const auto &codec = candidate.codec_from_config(config).name;

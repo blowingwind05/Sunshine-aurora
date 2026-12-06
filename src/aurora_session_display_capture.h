@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   #include "aurora_host_service.h"
@@ -38,10 +39,17 @@ namespace aurora::session_display {
 
   using display_id = std::uint32_t;  ///< Exact display identity reported by a platform backend. Zero is reserved.
 
+  /** @brief Encoded dimensions and nominal cadence, or a native mode when creating an output. */
+  struct display_mode {
+    unsigned width = 0, height = 0, fps = 0;
+    bool operator==(const display_mode &) const = default;
+  };
+
   /** @brief A request may be acknowledged only by its assigned generation and exact target. */
   struct switch_request {
     std::uint32_t generation;  ///< Nonzero, never reused within this stream.
     display_id id;  ///< Requested native target.
+    display_mode mode {};  ///< Nonempty only for a same-output media reconfiguration.
     bool operator==(const switch_request &) const = default;
   };
 
@@ -54,6 +62,7 @@ namespace aurora::session_display {
     std::optional<switch_request> pending;  ///< Queued or in progress.
     std::optional<std::uint32_t> first_frame;  ///< First successfully transmitted real target IDR.
     display_id failed = 0;  ///< Last rejected target, cleared by a new command.
+    display_mode video_mode {};  ///< Latest media mode confirmed by presentation.
   };
 
   /** @brief Result of asking the current stream to switch to a specific display. */
@@ -138,10 +147,13 @@ namespace aurora::session_display {
     }
 
     /** @brief Bind the first real converted source, and reject a later change before it can be encoded. */
-    bool observe_source(display_id id, bool ordinary, std::uint32_t *observed_generation = nullptr) {
+    bool observe_source(display_id id, bool ordinary, std::uint32_t *observed_generation = nullptr,
+                        std::uint32_t media_generation = 0) {
       const std::lock_guard lock {mutex};
       if (!state.enabled || state.source_lost) return false;
       if (state.pending && switching && id == state.pending->id && !ordinary) {
+        // A same-ID capturer can still have old samples queued during reinitialization.
+        if (state.pending->mode.width && media_generation != state.pending->generation) return true;
         target_observed = true;
         if (observed_generation) *observed_generation = state.pending->generation;
         return true;
@@ -201,12 +213,14 @@ namespace aurora::session_display {
     bool reject_before_capture(const switch_request &request) {
       const std::lock_guard lock {mutex};
       if (!taken || switching || state.source_lost || !state.active || state.pending != request) return false;
-      state.failed = request.id;
-      state.pending.reset();
-      taken = false;
-      // A previously confirmed exact route keeps its ownership.
-      exclusive = active_generation != 0;
+      reject_pending();
       return true;
+    }
+
+    /** @brief Recover the confirmed route if an unstarted media request missed its deadline. */
+    void expire_queued_media(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) {
+      const std::lock_guard lock {mutex};
+      if (state.pending && state.pending->mode.width && !switching && now >= deadline) reject_pending();
     }
 
     /** @brief Allow the capture worker to observe the target only after the input queue has been frozen. */
@@ -226,7 +240,8 @@ namespace aurora::session_display {
       if (locked) return desktop_epoch && !generation;
       if (state.pending && switching) {
         return target_observed && id == state.pending->id && generation == state.pending->generation &&
-               (state.first_frame ? first_frame_epoch == desktop_epoch : real_idr);
+               (!state.first_frame ? real_idr :
+                first_frame_epoch == desktop_epoch || (state.pending->mode.width && real_idr));
       }
       return active_generation == 0 || (generation == active_generation && id == state.active);
     }
@@ -236,10 +251,11 @@ namespace aurora::session_display {
       const std::lock_guard lock {mutex};
       if (!switching || !target_observed || !state.pending || state.pending->id != id || state.pending->generation != generation ||
           std::chrono::steady_clock::now() >= deadline) return;
-      if (!state.first_frame) {
-        if (!real_idr) return;
+      if (!state.first_frame || first_frame_epoch != desktop_epoch) {
+        if (!real_idr || (state.first_frame && !state.pending->mode.width)) return;
         state.first_frame = frame;
         first_frame_epoch = desktop_epoch;
+        next_frame = 0;
       }
       if (first_frame_epoch == desktop_epoch) sent_frames[next_frame++ % sent_frames.size()] = frame;
     }
@@ -255,6 +271,10 @@ namespace aurora::session_display {
       state.active = source = state.pending->id;
       ordinary_source = false;
       active_generation = generation;
+      if (state.pending->mode.width) {
+        state.video_mode = state.pending->mode;
+        active_media_generation = generation;
+      }
       state.pending.reset();
       state.first_frame.reset();
       taken = switching = target_observed = false;
@@ -263,17 +283,26 @@ namespace aurora::session_display {
     }
 
     /** @brief Queue a target, collapsing retries for the pending or confirmed target. */
-    submit_result submit(display_id id) {
+    submit_result submit(display_id id, display_mode mode = {}) {
       const std::lock_guard lock {mutex};
       if (!id || !state.enabled || !state.active || state.source_lost) return submit_result::unavailable;
-      if (state.pending) return state.pending->id == id ? submit_result::pending : submit_result::busy;
-      if (state.active == id) return submit_result::confirmed;
+      if (state.pending) return state.pending->id == id && state.pending->mode == mode ? submit_result::pending : submit_result::busy;
+      if (mode.width && state.active != id) return submit_result::unavailable;
+      if (state.active == id && (!mode.width || state.video_mode == mode)) return submit_result::confirmed;
       if (generation == std::numeric_limits<std::uint32_t>::max()) return submit_result::unavailable;
       state.failed = 0;
-      state.pending = switch_request {++generation, id};
+      state.pending = switch_request {++generation, id, mode};
       deadline = std::chrono::steady_clock::now() + std::chrono::seconds {15};
       exclusive = true;
       return submit_result::pending;
+    }
+
+    /** @brief Snapshot the media configuration to use when opening a new capture instance. */
+    std::pair<display_mode, std::uint32_t> media_settings(bool ordinary = true) const {
+      const std::lock_guard lock {mutex};
+      if (ordinary && switching && state.pending && state.pending->mode.width)
+        return {state.pending->mode, state.pending->generation};
+      return {state.video_mode, active_media_generation};
     }
 
     /** @brief Read the latest public capture state without entering the stream registry. */
@@ -299,12 +328,21 @@ namespace aurora::session_display {
       const std::lock_guard lock {mutex};
       state = {};
       source = 0;
+      active_generation = active_media_generation = 0;
       ordinary_source = false;
       taken = switching = target_observed = false;
       next_frame = 0;
     }
 
   private:
+    /** @brief Drop unstarted work while retaining ownership of a previously confirmed exact route. */
+    void reject_pending() {
+      state.failed = state.pending->id;
+      state.pending.reset();
+      taken = false;
+      exclusive = active_generation != 0;
+    }
+
     mutable std::mutex mutex;
     capture_state state;
     display_id source = 0;  ///< Exact source observed by the encoder before sender confirmation.
@@ -312,6 +350,7 @@ namespace aurora::session_display {
     std::chrono::steady_clock::time_point deadline {};
     std::uint32_t generation = 0;
     std::uint32_t active_generation = 0;
+    std::uint32_t active_media_generation = 0;  ///< Survives later display selections.
     std::uint64_t first_frame_epoch = 0;  ///< Desktop epoch of the pending handoff's first sent frame.
     std::array<std::uint32_t, 4096> sent_frames {};  ///< Bounds membership even across the RTP frame-number wrap.
     std::size_t next_frame = 0;

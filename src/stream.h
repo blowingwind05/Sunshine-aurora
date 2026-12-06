@@ -112,6 +112,9 @@ namespace stream {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     /** @brief Capture/input handle valid for the lifetime of this exact stream. */
     aurora::session_display::capture_target &aurora_display_capture(session_t &session);
+
+    /** @brief Retain capture configuration until the shared video producer drains. */
+    std::shared_ptr<aurora::session_display::capture_target> aurora_display_capture_handle(session_t &session);
 #endif
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))

@@ -136,7 +136,7 @@ TEST(InputDisplayBarrierTest, ConsumesOnlyExactPacketLength) {
 TEST_F(InputGamepadSessionTest, DisplayBarrierSerializesPauseValidationAndResume) {
   auto session = input::alloc(std::make_shared<safe::mail_raw_t>(), "display-barrier-fixture");
   std::vector<std::pair<std::uint32_t, std::uint32_t>> calls;
-  const auto before = [&] { calls.emplace_back(0, 0); };
+  const auto before = [&] { calls.emplace_back(0, 0); return true; };
   const auto validator = [&](std::uint32_t generation, std::uint32_t presented) {
     calls.emplace_back(generation, presented);
     return presented == 0xF0E0D0C0;
@@ -188,6 +188,13 @@ TEST_F(InputGamepadSessionTest, DisplayBarrierSerializesPauseValidationAndResume
   next();
   next();
   EXPECT_EQ(calls.size(), 3);  // Duplicate begin and replay are harmless.
+  ASSERT_TRUE(input::enqueue_display_switch(session, generation + 1, [] { return false; }, validator));
+  input::passthrough(session, display_barrier(generation + 1, 0xF0E0D0C0), true);
+  next();
+  next();
+  EXPECT_TRUE(allowed(MOUSE_MOVE_ABS_MAGIC));
+  EXPECT_FALSE(allowed(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5));
+  EXPECT_EQ(calls.size(), 3);  // A failed media start restores the old route and disregards its new barrier.
   ASSERT_TRUE(input::enqueue_display_switch(session, generation + 1, before, validator));
   next();
   EXPECT_FALSE(allowed(MOUSE_MOVE_ABS_MAGIC));

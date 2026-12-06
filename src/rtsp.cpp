@@ -804,6 +804,7 @@ namespace rtsp_stream {
       if (privacy) {
         result.can_create = false;
         result.can_select = false;
+        result.can_configure = false;
       }
       return result;
     }

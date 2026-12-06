@@ -735,15 +735,19 @@ namespace video {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   struct windows_display_encoding;  ///< Validated capture and codec for a Windows physical display switch.
 
+  /** @brief Check whether the active Windows capture uses the native encoder supported for same-output changes. */
+  bool windows_can_configure(std::uint32_t active);
+
   /**
    * @brief Verify the negotiated video mode against the exact requested output before pausing input.
    * @param config Client's negotiated video configuration.
    * @param previous Last confirmed capture output ID.
    * @param target Requested physical capture output ID.
+   * @param same_encoder Require the current NVENC encoder implementation for a same-output media change.
    * @return The prepared capture, or null if its equivalent encoder could not be verified.
    */
   std::shared_ptr<windows_display_encoding> prepare_windows_display_encoding(
-    config_t config, std::uint32_t previous, std::uint32_t target);
+    config_t config, std::uint32_t previous, std::uint32_t target, bool same_encoder = false);
 
   /**
    * @brief Hand the prepared capture to the async worker and publish its exact target.

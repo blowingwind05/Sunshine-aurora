@@ -2408,6 +2408,10 @@ namespace stream {
       return session.display_control.capture;
     }
 
+    std::shared_ptr<aurora::session_display::capture_target> aurora_display_capture_handle(session_t &session) {
+      return session.display_control.capture_handle;
+    }
+
     /** @brief Begin reinit on the ordered input worker after old input has been released. */
     bool start_display_switch(session_t &session, const aurora::session_display::switch_request &request,
       const std::shared_ptr<const aurora::session_display::lease> &lease
@@ -2418,20 +2422,30 @@ namespace stream {
       if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
       const std::lock_guard lock {session.display_guard_mutex};
       if (state(session) != state_e::RUNNING) return false;
+      auto &capture = session.display_control.capture;
+      if (request.mode.width) {
+        capture.expire_queued_media();
+        if (capture.snapshot().pending != request) return true;
+      }
 #if defined(_WIN32)
       if (aurora::host_service::active()) {
         const auto desktop = aurora::session_display::current_service_capture_desktop();
         if (desktop.kind != aurora::host_service::desktop_kind::Ordinary || desktop.epoch != desktop_epoch)
-          return session.display_control.capture.reject_before_capture(request);
+          return capture.reject_before_capture(request) || (request.mode.width && capture.snapshot().pending != request);
       }
 #endif
-      if (!session.display_control.capture.begin(request)) return false;
 #if defined(_WIN32)
       if ((lease && (lease->id() != request.id || !lease->ready())) ||
-          !aurora::session_display::windows_capture_name(request.id)) return false;
+          !aurora::session_display::windows_capture_name(request.id)) {
+        return request.mode.width && (capture.reject_before_capture(request) || capture.snapshot().pending != request);
+      }
+      if (!capture.begin(request)) {
+        return request.mode.width && (capture.reject_before_capture(request) || capture.snapshot().pending != request);
+      }
       if (!video::activate_windows_display_encoding(request.id, std::move(prepared))) return false;
       session.owns_windows_capture = true;
 #else
+      if (!capture.begin(request)) return false;
       std::function<bool(std::uint32_t)> owns;
       if (lease) {
         owns = [lease](std::uint32_t id) { return lease->id() == id && lease->ready(); };
@@ -2481,9 +2495,12 @@ namespace stream {
       namespace displays = aurora::session_display;
       if (!authorized()) return displays::result {displays::status::denied};
       const auto &video = session.config.monitor;
-      const displays::display_mode mode {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height),
+      const displays::display_mode initial_mode {static_cast<unsigned>(video.width), static_cast<unsigned>(video.height),
         static_cast<unsigned>(video.framerate)};
+      const auto confirmed = session.display_control.capture.media_settings(false).first;
+      const auto mode = confirmed.width ? confirmed : initial_mode;
       auto command = request;
+      bool can_configure = false;
 #if defined(_WIN32)
       std::uint64_t desktop_epoch = 0;
       if (aurora::host_service::active()) {
@@ -2495,12 +2512,14 @@ namespace stream {
         desktop_epoch = desktop.epoch;
       }
       session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
+      can_configure = session.display_switch_opt_in &&
+                      video::windows_can_configure(session.display_control.capture.snapshot().active);
       if (command.action == displays::operation::create && !command.mode.width) command.mode = mode;
       const auto &backend = displays::windows_backend();
 #else
       const auto &backend = displays::mac_backend();
 #endif
-      auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode);
+      auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode, can_configure);
 #if defined(_WIN32)
       if (reply.active && !session.privacy_display.empty() && display_device::aurora_only_display_active(session.privacy_display)) {
         const auto active = std::ranges::find(reply.displays, reply.active, &displays::display::id);
@@ -2510,27 +2529,34 @@ namespace stream {
         }
       }
 #endif
-      if (request.action != displays::operation::select || reply.state != displays::status::pending) return reply;
+      if ((request.action != displays::operation::select && request.action != displays::operation::configure) ||
+          reply.state != displays::status::pending) return reply;
       const auto pending = session.display_control.capture.take_pending();
       if (pending) {
         const auto lease = session.display_control.lease_for(pending->id);
 #if defined(_WIN32)
         std::shared_ptr<video::windows_display_encoding> prepared;
         const auto target = std::ranges::find(reply.displays, pending->id, &displays::display::id);
-        if (!lease && (target == reply.displays.end() || (!target->virtual_output && !target->owned_virtual))) {
+        const bool configuring = pending->mode.width != 0;
+        if (configuring || (!lease && (target == reply.displays.end() || (!target->virtual_output && !target->owned_virtual)))) {
           auto config = video;
+          const auto requested = configuring ? pending->mode : mode;
+          config.width = requested.width;
+          config.height = requested.height;
+          if (configuring || confirmed.width) config.framerateX100 = 0;
+          config.framerate = requested.fps;
           if (session.video.bitrate) {
             if (const auto bitrate = session.video.bitrate->resume_target(); bitrate > 0) config.bitrate = bitrate;
           }
-          prepared = video::prepare_windows_display_encoding(config, reply.active, pending->id);
+          prepared = video::prepare_windows_display_encoding(config, reply.active, pending->id, configuring);
           if (!prepared || session.display_control.capture.expired() || !authorized()) {
             const bool preserved = session.display_control.capture.reject_before_capture(*pending);
             if (!authorized()) return displays::result {displays::status::denied};
             if (!preserved) return displays::result {displays::status::unavailable};
             auto rejected = session.display_control.apply({displays::operation::list}, backend, authorized,
-                                                        session.display_switch_opt_in, mode);
+                                                        session.display_switch_opt_in, mode, can_configure);
             if (rejected.state == displays::status::ok) {
-              rejected.state = displays::status::unavailable;
+              rejected.state = configuring ? displays::status::mode_unavailable : displays::status::unavailable;
               rejected.affected = pending->id;
             }
             return rejected;
@@ -2538,10 +2564,12 @@ namespace stream {
         }
         auto start = [&session, pending, lease, desktop_epoch, prepared = std::move(prepared)]() mutable {
           if (!start_display_switch(session, *pending, lease, std::move(prepared), desktop_epoch)) stop(session);
+          return session.display_control.capture.snapshot().pending == pending;
         };
 #else
         auto start = [&session, pending, lease] {
           if (!start_display_switch(session, *pending, lease)) stop(session);
+          return session.display_control.capture.snapshot().pending == pending;
         };
 #endif
         if (!input::enqueue_display_switch(session.input, pending->generation, std::move(start), [&session](std::uint32_t generation, std::uint32_t frame) {
@@ -2560,9 +2588,10 @@ namespace stream {
     }
 
     bool aurora_display_failed(const session_t &session) {
+      auto &capture = session.display_control.capture;
+      capture.expire_queued_media();
 #if defined(_WIN32)
       if (aurora::host_service::active()) {
-        const auto &capture = session.display_control.capture;
         if (capture.snapshot().source_lost || capture.expired()) return true;
         const auto desktop = aurora::session_display::current_service_capture_desktop();
         if (desktop.kind == aurora::host_service::desktop_kind::Ordinary &&
@@ -2583,8 +2612,7 @@ namespace stream {
         if (exact && !aurora::session_display::windows_capture_name(exact)) return true;
       }
 #endif
-      return session.display_control.capture.snapshot().source_lost ||
-             session.display_control.capture.expired() || session.display_control.lost_target();
+      return capture.snapshot().source_lost || capture.expired() || session.display_control.lost_target();
     }
 #endif
 

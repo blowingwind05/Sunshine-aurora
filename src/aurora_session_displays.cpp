@@ -42,6 +42,13 @@ namespace aurora::session_display {
       return first_width && first_height && second_width && second_height &&
              std::uint64_t {first_width} * second_height == std::uint64_t {second_width} * first_height;
     }
+
+    /** @brief Validate encoded, chroma-aligned dimensions and the supported nominal frame rates. */
+    bool legal_video_mode(display_mode mode) {
+      return mode.width >= 320 && mode.width <= 7680 && mode.height >= 200 && mode.height <= 4320 &&
+             !(mode.width % 2) && !(mode.height % 2) &&
+             (mode.fps == 30 || mode.fps == 60 || mode.fps == 120 || mode.fps == 144);
+    }
   }
 
   std::optional<command> parse(std::string_view query) {
@@ -63,6 +70,7 @@ namespace aurora::session_display {
         else if (value == "create"sv) action = operation::create;
         else if (value == "select"sv) action = operation::select;
         else if (value == "remove"sv) action = operation::remove;
+        else if (value == "configure"sv) action = operation::configure;
         else return {};
       } else {
         const auto key = std::ranges::find(keys, name);
@@ -77,6 +85,8 @@ namespace aurora::session_display {
     if (*action == operation::create) {
       if (id || (has_mode && (width > 7680 || height > 4320 || fps > 240 ||
           !legal_mode(static_cast<int>(width), static_cast<int>(height), static_cast<int>(fps))))) return {};
+    } else if (*action == operation::configure) {
+      if (!id || create_request || !legal_video_mode({width, height, fps})) return {};
     } else if (create_request || has_mode || (*action == operation::list ? id != 0 : id == 0)) {
       return {};
     }
@@ -84,7 +94,7 @@ namespace aurora::session_display {
   }
 
   result controller::describe(status state, display_id affected, const backend &platform,
-    const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode) const {
+    const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode, bool configuring_available) const {
     if (!authorized()) return result {status::denied};
     const auto capture_state = capture.snapshot();
     if (!capture_state.active) return result {status::not_ready};
@@ -100,6 +110,7 @@ namespace aurora::session_display {
     }
     reply.failed = capture_state.failed;
     reply.can_select = switching_available;
+    if (!reply.pending) reply.video_mode = capture_state.video_mode;
     const bool inventory_allowed = (capture_state.inventory_safe || switching_available) && !capture_state.pending;
     reply.can_create = inventory_allowed && owned.size() < max_leases &&
       removed.size() < max_retired && platform.available();
@@ -121,6 +132,7 @@ namespace aurora::session_display {
         inventory_allowed && owner.id != capture_state.active, 0, 0, 0});
     }
     if (reply.displays.size() > 32) return result {status::not_ready};
+    reply.can_configure = reply.active && configuring_available;
     if (!reply.active) {
       reply.can_create = false;
       if (reply.state == status::ok) reply.state = status::not_ready;
@@ -137,14 +149,15 @@ namespace aurora::session_display {
   }
 
   result controller::apply(const command &request, const backend &platform, const std::function<bool()> &authorized,
-    bool switching_available, display_mode stream_mode) {
+    bool switching_available, display_mode stream_mode, bool configuring_available) {
+    configuring_available = configuring_available && switching_available;
     if (!authorized()) return result {status::denied};
     const auto state = capture.snapshot();
     if (!state.enabled) return result {status::unsupported};
     if (request.action == operation::select && !switching_available) return result {status::switch_unavailable};
     if (!state.active) return result {status::not_ready};
     const auto describe_now = [&](status state, display_id affected = 0) {
-      return describe(state, affected, platform, authorized, switching_available, stream_mode);
+      return describe(state, affected, platform, authorized, switching_available, stream_mode, configuring_available);
     };
     const auto describe_created = [&](display_id id) {
       auto reply = describe_now(status::ok, id);
@@ -200,7 +213,8 @@ namespace aurora::session_display {
 
       case operation::select: {
         if (state.pending) {
-          return describe_now(state.pending->id == request.id ? status::pending : status::busy, state.pending->id);
+          return describe_now(state.pending->id == request.id && !state.pending->mode.width ? status::pending : status::busy,
+                              state.pending->id);
         }
         const auto topology = describe_now(status::ok);
         if (topology.state != status::ok) return topology;
@@ -211,6 +225,36 @@ namespace aurora::session_display {
         if (!authorized()) return result {status::denied};
         switch (capture.submit(request.id)) {
           case submit_result::confirmed: return describe_now(status::ok, request.id);
+          case submit_result::pending: return describe_now(status::pending, request.id);
+          case submit_result::busy: return describe_now(status::busy);
+          case submit_result::unavailable: return describe_now(status::not_ready);
+        }
+        break;
+      }
+
+      case operation::configure: {
+        if (!configuring_available) return describe_now(status::switch_unavailable);
+        if (!legal_video_mode(request.mode)) return describe_now(status::invalid_request);
+        if (state.pending) {
+          return describe_now(state.pending->id == request.id && state.pending->mode == request.mode ? status::pending : status::busy,
+                              state.pending->id);
+        }
+        if (request.id != state.active) return describe_now(status::not_found);
+        auto current = describe_now(status::ok, request.id);
+        if (current.state != status::ok) return current;
+        const auto target = std::ranges::find(current.displays, current.active, &display::id);
+        const auto rate = target->refresh_rate;
+        const bool rate_known = std::isfinite(rate) && rate > 0;
+        if (rate_known ? rate < request.mode.fps * 0.99 : request.mode.fps > 60)
+          return describe_now(status::mode_unavailable, request.id);
+        if (!authorized()) return result {status::denied};
+        const auto effective = state.video_mode.width ? state.video_mode : stream_mode;
+        if (effective == request.mode) {
+          current.video_mode = effective;
+          return current;
+        }
+        switch (capture.submit(request.id, request.mode)) {
+          case submit_result::confirmed: return current;
           case submit_result::pending: return describe_now(status::pending, request.id);
           case submit_result::busy: return describe_now(status::busy);
           case submit_result::unavailable: return describe_now(status::not_ready);

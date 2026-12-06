@@ -27,12 +27,12 @@ namespace input {
    * @brief Queue an exclusive display transition on the same worker as pointer packets.
    * @param input Active stream input state.
    * @param generation Nonzero generation increasing within this stream.
-   * @param on_paused Called after the old buttons and touch port have been cleared.
+   * @param on_paused Called after releasing the old buttons. False restores the previous route.
    * @param validate_barrier Validates the presented frame and arms the platform route before returning true.
    * @return True when queued. No success callback is emitted for a stale or closed generation.
    */
   [[nodiscard]] bool enqueue_display_switch(const std::shared_ptr<input_t> &input, std::uint32_t generation,
-                                            std::function<void()> on_paused, display_barrier_validator_t validate_barrier);
+                                            std::function<bool()> on_paused, display_barrier_validator_t validate_barrier);
 
   /**
    * @brief Close this input epoch and release held buttons before destroying the platform selection.

@@ -800,6 +800,9 @@ namespace platf {
     std::uint32_t aurora_display_id = 0;  ///< Exact Windows capture target, when uniquely identified.
     std::uintptr_t aurora_monitor = 0;  ///< Local monitor handle from the captured DXGI output.
 #endif
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    std::uint32_t aurora_media_generation = 0;  ///< Media configuration used when this capture instance opened.
+#endif
 
     // Offsets for when streaming a specific monitor. By default, they are 0.
     int offset_x {0};  ///< Horizontal capture offset in physical pixels.

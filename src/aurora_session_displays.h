@@ -16,13 +16,7 @@
 
 namespace aurora::session_display {
   /** @brief Supported authenticated operations. */
-  enum class operation { list, create, select, remove };
-
-  /** @brief Request for an exact extended virtual-display mode. */
-  struct display_mode {
-    unsigned width = 0, height = 0, fps = 0;
-    bool operator==(const display_mode &) const = default;
-  };
+  enum class operation { list, create, select, remove, configure };
 
   /** @brief Validated HTTPS command. */
   struct command {
@@ -63,6 +57,8 @@ namespace aurora::session_display {
     std::optional<std::uint32_t> first_frame;
     bool can_create = false;
     bool can_select = false;  ///< True only in integrations that confirm a client-visible video generation.
+    bool can_configure = false;  ///< The current backend can change the stream mode on its active display.
+    display_mode video_mode {};  ///< Last confirmed stream mode.
     std::vector<display> displays;
   };
 
@@ -99,11 +95,16 @@ namespace aurora::session_display {
    */
   class controller {
   public:
-    capture_target capture;  ///< Per-stream capture/input handoff.
+    const std::shared_ptr<capture_target> capture_handle = std::make_shared<capture_target>();  ///< Retained by the capture worker while draining.
+    capture_target &capture = *capture_handle;  ///< Per-stream capture/input handoff.
+
+    controller() = default;
+    controller(const controller &) = delete;
+    controller &operator=(const controller &) = delete;
 
     /** @brief Act while both the session and its certificate remain current. */
     result apply(const command &request, const backend &platform, const std::function<bool()> &authorized,
-      bool switching_available, display_mode stream_mode = {});
+      bool switching_available, display_mode stream_mode = {}, bool configuring_available = false);
 
     /** @brief Whether admitting a parallel stream would share a controlled display. */
     bool exclusive() const;
@@ -127,7 +128,7 @@ namespace aurora::session_display {
 
     /** @brief Scope topology to the session and recheck authorization before publishing it. */
     result describe(status state, display_id affected, const backend &platform,
-      const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode) const;
+      const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode, bool configuring_available) const;
 
     std::vector<owned_display> owned;
     std::set<display_id> removed;
