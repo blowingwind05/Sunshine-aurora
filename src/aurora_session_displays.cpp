@@ -110,7 +110,9 @@ namespace aurora::session_display {
     }
     reply.failed = capture_state.failed;
     reply.can_select = switching_available;
-    if (!reply.pending) reply.video_mode = capture_state.video_mode;
+    if (!reply.pending) {
+      reply.video_mode = capture_state.video_mode.width ? capture_state.video_mode : stream_mode;
+    }
     const bool inventory_allowed = (capture_state.inventory_safe || switching_available) && !capture_state.pending;
     reply.can_create = inventory_allowed && owned.size() < max_leases &&
       removed.size() < max_retired && platform.available();
