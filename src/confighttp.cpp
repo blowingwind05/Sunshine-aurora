@@ -1432,13 +1432,12 @@ namespace confighttp {
     output_tree["platform"] = SUNSHINE_PLATFORM;
     output_tree["version"] = PROJECT_VERSION;
 
-    // The service uses this route as an authenticated readiness check. Only
-    // return public process metadata and keep the protected profile off the wire.
-    if (!aurora::host_service::active()) {
-      auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
-      for (auto &[name, value] : vars) {
-        output_tree[name] = std::move(value);
-      }
+    auto contents = file_handler::read_file(config::sunshine.config_file.c_str());
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (aurora::host_service::active()) contents = sanitizeServiceSunshineConfig(contents);
+#endif
+    for (auto &[name, value] : config::parse_config(contents)) {
+      output_tree[name] = std::move(value);
     }
 
     send_response(response, output_tree);
@@ -1621,7 +1620,17 @@ namespace confighttp {
         // we should migrate the config file to straight JSON and get rid of all this nonsense
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
-      file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (aurora::host_service::active()) {
+        if (!auroraHostSaveServiceConfig(config_stream.str())) {
+          bad_request(response, request, "Unable to save protected service configuration");
+          return;
+        }
+      } else
+#endif
+      {
+        file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+      }
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {
@@ -2471,8 +2480,9 @@ namespace confighttp {
     server.default_resource["PUT"] = bad_request_handler;
     server.default_resource["GET"] = not_found_handler;
 
-    // Service workers use only readiness and Tailnet proof lifecycle routes.
+    // Service workers expose protected config editing and Tailnet proof lifecycle routes.
     server.resource["^/api/config$"]["GET"] = getConfig;
+    server.resource["^/api/config$"]["POST"] = saveConfig;
 #ifdef AURORA_SUNSHINE_HOST
     server.resource["^/api/aurora/client-grant$"]["POST"] = grantAuroraClient;
     server.resource["^/api/aurora/client-grant/expire$"]["POST"] = expireAuroraClientGrants;
@@ -2503,7 +2513,6 @@ namespace confighttp {
       server.resource["^/api/clients/unpair$"]["POST"] = unpair;
       server.resource["^/api/clients/unpair-all$"]["POST"] = unpairAll;
       server.resource["^/api/clients/update$"]["POST"] = updateClient;
-      server.resource["^/api/config$"]["POST"] = saveConfig;
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       server.resource["^/api/aurora/privacy$"]["GET"] = getAuroraPrivacy;
 #endif

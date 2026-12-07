@@ -8,7 +8,8 @@ if(AURORA_SUNSHINE_HOST)
     add_library(aurora_sunshine_engine STATIC ${SUNSHINE_TARGET_FILES})
     target_compile_definitions(aurora_sunshine_engine PRIVATE AURORA_SUNSHINE_HOST=1)
     set(sunshine_engine_target aurora_sunshine_engine)
-    set(sunshine_app_sources src/AuroraHostMain.cpp src/AuroraHostBootstrap.cpp)
+    set(sunshine_app_sources src/AuroraHostMain.cpp src/AuroraHostBootstrap.cpp
+        src/AuroraHostCompanion.cpp src/AuroraHostCompanionClipboard.cpp src/AuroraHostCompanionFiles.cpp)
 endif()
 
 if(APPLE AND NOT SUNSHINE_BUILD_HOMEBREW)

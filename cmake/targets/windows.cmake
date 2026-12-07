@@ -12,7 +12,7 @@ if(AURORA_SUNSHINE_HOST)
     target_sources(${sunshine_engine_target} PRIVATE ${aurora_session_display_sources})
     list(APPEND SUNSHINE_TARGET_FILES ${aurora_session_display_sources})
     # The managed runtime checks the interactive user's session and lock state.
-    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib shell32 ole32 uuid advapi32)
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib shell32 ole32 uuid advapi32 powrprof)
 else()
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib)
 endif()

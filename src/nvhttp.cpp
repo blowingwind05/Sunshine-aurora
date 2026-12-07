@@ -656,6 +656,13 @@ namespace nvhttp {
     return result::accepted;
   }
 
+  /** @brief Authorize the companion's TLS leaf against the live pairing and grant state. */
+  bool authorize_client_certificate(std::string_view cert) {
+    auto certificate = crypto::x509(cert);
+    std::lock_guard lock {client_auth_mutex()};
+    return certificate && verify_client_certificate(certificate.get()) == nullptr;
+  }
+
   void expire_tailnet_client_grants() {
     std::lock_guard lock {client_auth_mutex()};
     for (auto &client : client_root.named_devices) {
@@ -663,6 +670,9 @@ namespace nvhttp {
         client.tailnet_until = {};
       }
     }
+#ifdef _WIN32
+    auroraHostCompanionExpireGrants();
+#endif
   }
 #endif
 
@@ -1592,10 +1602,7 @@ namespace nvhttp {
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   bool aurora_screensaver_client_authorized(std::string_view cert) {
-    auto certificate = crypto::x509(cert);
-    if (!certificate) return false;
-    const std::lock_guard lock {client_auth_mutex()};
-    return verify_client_certificate(certificate.get()) == nullptr;
+    return authorize_client_certificate(cert);
   }
 
   bool aurora_check_display(pt::ptree &tree, bool before_switch) {
@@ -2418,10 +2425,7 @@ namespace nvhttp {
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
   bool aurora_session_display_client_authorized(std::string_view cert) {
-    auto certificate = crypto::x509(cert);
-    if (!certificate) return false;
-    const std::lock_guard lock {client_auth_mutex()};
-    return verify_client_certificate(certificate.get()) == nullptr;
+    return authorize_client_certificate(cert);
   }
 
   /** @brief Return the version-one display command result with typed JSON fields. */
@@ -2720,7 +2724,7 @@ namespace nvhttp {
           if (host_service) {
             // Simple-Web-Server posts this only after listen() and accept().
             http_server->start([&](unsigned short) {
-              if (!shutdown_event->peek()) auroraHostServiceReady();
+              if (!shutdown_event->peek()) auroraHostServiceReady(authorize_client_certificate);
             });
             return;
           }
