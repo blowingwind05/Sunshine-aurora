@@ -207,13 +207,47 @@ namespace aurora::session_display {
         return candidate == all.m_paths.end() ? nullptr : &*candidate;
       }
 
+      using hdr_states = std::map<std::string, display_device::HdrState>;
+
+      /**
+       * @brief Save HDR preferences for active displays outside the host's leases.
+       * @param active Validated topology immediately before a mode change.
+       * @return Supported displays keyed by their stable monitor identity.
+       */
+      hdr_states snapshot_hdr(const PathAndModeData &active) const {
+        hdr_states saved;
+        for (const auto &path : active.m_paths) {
+          const auto id = api->getDeviceId(path);
+          if (id.empty() || std::ranges::any_of(leases, [&](const auto &lease) {
+                return lease.second.device_id == id;
+              })) continue;
+          if (const auto hdr = api->getHdrState(path)) saved.emplace(id, *hdr);
+        }
+        return saved;
+      }
+
+      /**
+       * @brief Restore changed HDR preferences on monitors still present after a mode change.
+       * @param saved Preferences from immediately before the mutation.
+       * @param active Newly queried active paths, including their current target addresses.
+       */
+      void restore_hdr(const hdr_states &saved, const PathAndModeData &active) const {
+        for (const auto &path : active.m_paths) {
+          const auto it = saved.find(api->getDeviceId(path));
+          if (it == saved.end()) continue;
+          const auto current = api->getHdrState(path);
+          if (current && *current != it->second) api->setHdrState(path, it->second);
+        }
+      }
+
       // The host lock serializes leases. Rechecking also catches changes made
       // by Windows or another app while validation was in progress.
       std::optional<bool> apply(const PathAndModeData &before, const PathAndModeData &after,
-          const DISPLAYCONFIG_PATH_INFO &affected, const target &expected) {
+          const DISPLAYCONFIG_PATH_INFO &affected, const target &expected, hdr_states &saved) {
         if (api->setDisplayConfig(after.m_paths, after.m_modes, topology_flags | SDC_VALIDATE) != ERROR_SUCCESS) return {};
         const auto current = api->queryDisplayConfig(QueryType::Active);
         if (!current || !same_configuration(before, *current) || identity(affected) != expected) return {};
+        saved = snapshot_hdr(*current);
         return api->setDisplayConfig(after.m_paths, after.m_modes, topology_flags | SDC_APPLY) == ERROR_SUCCESS;
       }
 
@@ -228,8 +262,10 @@ namespace aurora::session_display {
           auto after = *before;
           after.m_paths.erase(after.m_paths.begin() + (path - before->m_paths.data()));
           if (!compact_modes(after)) return false;
-          std::ignore = apply(*before, after, *path, owner->second);
+          hdr_states saved;
+          const auto applied = apply(*before, after, *path, owner->second, saved);
           const auto verified = api->queryDisplayConfig(QueryType::Active);
+          if (applied && verified) restore_hdr(saved, *verified);
           if (!verified || !same_configuration(after, *verified)) return false;
         }
         leases.erase(owner);
@@ -418,7 +454,8 @@ namespace aurora::session_display {
       if (!id) return {};
       state->leases.emplace(id, *key);
 
-      const auto applied = state->apply(*active, *config, *path, *key);
+      display_state::hdr_states saved;
+      const auto applied = state->apply(*active, *config, *path, *key, saved);
       if (!applied.value_or(false)) {
         // Until Windows accepts the change, an output that appears could be
         // someone else's. Never disable it as part of a failed request.
@@ -426,6 +463,7 @@ namespace aurora::session_display {
         failure = status::mode_unavailable;
         if (applied) {
           const auto current = state->api->queryDisplayConfig(QueryType::Active);
+          if (current) state->restore_hdr(saved, *current);
           if (!current || !same_configuration(*active, *current)) failure = status::cleanup_unconfirmed;
         }
         return {};
@@ -445,12 +483,15 @@ namespace aurora::session_display {
           const bool matching_refresh = !mode.fps || std::abs(refresh_rate(*live) - mode.fps) < 0.5;
           std::erase_if(verified->m_paths, [&](const auto &entry) { return address(entry.targetInfo) == key->path; });
           if (exact_size && matching_refresh && same_configuration(*active, *verified)) {
+            state->restore_hdr(saved, *verified);
             failure = status::ok;
             return std::make_unique<windows_lease>(state, id, mode);
           }
         }
       }
       failure = state->close_locked(id) ? status::mode_unavailable : status::cleanup_unconfirmed;
+      // Rollback may have observed HDR already reset by the original apply.
+      if (const auto current = state->api->queryDisplayConfig(QueryType::Active)) state->restore_hdr(saved, *current);
       return {};
     }
   }
