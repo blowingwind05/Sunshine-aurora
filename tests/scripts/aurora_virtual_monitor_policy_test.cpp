@@ -47,29 +47,46 @@ int main() {
 
   auto after = before;
   after.displays[after.count++] = {42, 3390, 0, 1920, 1080, true, false, false, 0};
-  require(may_configure(before, after, 42), "new owned output eligible");
-  require(!may_configure(before, after, 20) && !may_configure(before, after, 0), "reject preexisting and invalid IDs");
+  require(same_display_set(before, before, 42), "accept the original IDs while registration is pending");
+  require(same_display_set(before, after, 42), "new owned output eligible");
+  require(!same_display_set(before, after, 20) && !same_display_set(before, after, 0), "reject preexisting and invalid IDs");
   auto moved = after;
   moved.displays[0].x = 1;
-  require(!may_configure(before, moved, 42), "reject changed physical geometry");
-  moved = after;
   moved.main = 20;
-  require(!may_configure(before, moved, 42), "reject changed main display");
+  require(same_display_set(before, moved, 42), "arrangement changes do not change display membership");
+  const auto current_origin = extension_origin(moved, 1920, 42);
+  require(current_origin && current_origin->x == 3390 && current_origin->y == -100, "place relative to the current main display");
   moved = after;
   moved.displays[moved.count++] = {43, -640, 0, 640, 480, true, false, false, 0};
-  require(!may_configure(before, moved, 42), "reject unrelated hotplug");
+  require(!same_display_set(before, moved, 42), "reject unrelated hotplug");
+  moved = after;
+  moved.displays[1].id = 21;
+  require(!same_display_set(before, moved, 42), "reject replacement of an existing display");
   moved = after;
   moved.displays[2].builtin = true;
-  require(!may_configure(before, moved, 42), "never configure a built-in display");
+  require(!same_display_set(before, moved, 42), "never configure a built-in display");
 
-  auto mirroring = after;
-  mirroring.displays[0].mirrored = true;
-  mirroring.displays[2].mirrored = true;
-  mirroring.displays[2].mirror_source = 10;
-  require(may_configure(before, mirroring, 42), "only the new display may be unmirrored");
-  require(!layout_preserved(before, mirroring, 42), "do not publish a transient mirror layout");
-  mirroring.displays[2].mirror_source = 20;
-  require(!may_configure(before, mirroring, 42), "reject unrelated mirror change");
+  // WindowServer can briefly move, resize, and mirror the first virtual screen while
+  // registering the second. Compute placement from the current layout, excluding the
+  // new screen's temporary location.
+  auto registering_second = after;
+  registering_second.displays[2] = {42, 3500, 20, 1600, 900, true, true, false, 0};
+  registering_second.displays[registering_second.count++] = {43, 7000, 0, 1280, 720, true, true, false, 42};
+  require(same_display_set(after, registering_second, 43), "allow rearrangement while registering a second virtual output");
+  const auto initial_placement = extension_origin(registering_second, 1280, 43);
+  require(initial_placement && initial_placement->x == 5100, "ignore the new output's temporary position");
+  auto mirrored_at_origin = registering_second.displays[3];
+  mirrored_at_origin.x = initial_placement->x;
+  require(!ready(mirrored_at_origin, *initial_placement, 1280, 720, 60, 1280, 720, 60),
+    "do not publish a temporary mirror");
+  auto settled = after;
+  settled.displays[settled.count++] = {43, 5310, 0, 1280, 720, true, false, false, 0};
+  const auto settled_placement = extension_origin(settled, 1280, 43);
+  require(settled_placement && settled_placement->x == 5310 &&
+    ready(settled.displays[3], *settled_placement, 1280, 720, 60, 1280, 720, 60),
+    "publish independently extended second output after the alignment settles");
+  registering_second.main = 43;
+  require(!extension_origin(registering_second, 1280, 43), "wait for a placement anchor if the new output is briefly primary");
 
   const auto &virtual_display = after.displays[2];
   require(ready(virtual_display, *origin, 1920, 1080, 60, 1920, 1080, 59.94), "verified mode and origin");
@@ -101,7 +118,7 @@ int main() {
     auto extended = full;
     extended.displays[extended.count++] = {id, static_cast<double>(placement->x), static_cast<double>(placement->y),
       1920, 1080, true, false, false, 0};
-    require(layout_preserved(full, extended, id), "extend without moving existing physical or virtual displays");
+    require(same_display_set(full, extended, id), "recognize each newly extended output");
     slots.publish(*slot, id, {1920, 1080, 60});
     require(slots.published(*slot) == id && slots.configured_mode(*slot).width == 1920, "retain each output's ID and mode");
     full = extended;

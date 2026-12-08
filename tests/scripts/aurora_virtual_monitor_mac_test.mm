@@ -6,8 +6,10 @@
 #include "src/platform/macos/aurora_virtual_monitor_policy.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <unistd.h>
 
@@ -57,33 +59,36 @@ namespace {
     }
     auto error = aurora_virtual_monitor_error::none;
 
-    auto one = aurora_virtual_monitor_t::create(1920, 1080, 60, &error);
-    if (!one) {
-      return fail("first monitor could not be created or verified", error);
-    }
-    const auto first_id = one->display_id();
-    auto two = aurora_virtual_monitor_t::create(1280, 720, 60, &error);
-    if (!two) {
-      return fail("second monitor could not be created or verified", error);
-    }
-    const auto second_id = two->display_id();
-    const auto targets = aurora_virtual_monitor_t::enumerate_owned();
-    if (!first_id || !second_id || first_id == second_id || !one->matches(first_id) || one->matches(second_id) || !two->matches(second_id) || !targets || targets->size() != 2) {
-      return fail("owned display IDs do not match two ready targets");
+    std::array<std::unique_ptr<aurora_virtual_monitor_t>, slots_t::limit> monitors;
+    for (std::size_t i = 0; i < monitors.size(); ++i) {
+      monitors[i] = aurora_virtual_monitor_t::create(i == 0 ? 1920 : 1280, i == 0 ? 1080 : 720, 60, &error);
+      if (!monitors[i]) {
+        std::fprintf(stderr, "Creation failed for virtual monitor %zu\n", i + 1);
+        return fail("could not create or verify a virtual monitor", error);
+      }
+      const auto targets = aurora_virtual_monitor_t::enumerate_owned();
+      if (!targets || targets->size() != i + 1) {
+        return fail("an existing virtual monitor stopped being an extended target");
+      }
     }
     if (aurora_virtual_monitor_t::create(1920, 1080, 60, &error) || error != aurora_virtual_monitor_error::capacity) {
-      return fail("third create did not hit the Host-wide capacity", error);
+      return fail("create above the Host-wide capacity was allowed", error);
     }
-    if (!two->close() || CGDisplayIsOnline(second_id) || !one->matches(first_id)) {
-      return fail("release did not remove only the second monitor");
+    const auto first_id = monitors.front()->display_id();
+    for (std::size_t i = monitors.size() - 1; i > 0; --i) {
+      const auto id = monitors[i]->display_id();
+      if (!monitors[i]->close() || CGDisplayIsOnline(id) || !monitors.front()->matches(first_id)) {
+        return fail("release affected a different virtual monitor");
+      }
     }
-    one.reset();
+    monitors.front().reset();
     const auto remaining = aurora_virtual_monitor_t::enumerate_owned();
     const auto restored = read_layout();
-    if (CGDisplayIsOnline(first_id) || !remaining || !remaining->empty() || !restored || !layout_preserved(*original, *restored, 0)) {
-      return fail("RAII release or original display layout verification failed");
+    if (CGDisplayIsOnline(first_id) || !remaining || !remaining->empty() || !restored ||
+        restored->main != original->main || !same_display_set(*original, *restored, 0)) {
+      return fail("RAII release or original online display verification failed");
     }
-    std::printf("PASS: verified and removed only owned IDs %u and %u\n", first_id, second_id);
+    std::printf("PASS: verified and removed %zu virtual monitors\n", monitors.size());
     return 0;
   }
 }  // namespace
@@ -108,7 +113,7 @@ int main(int argc, const char *argv[]) {
     if (!available) {
       return fail("this OS cannot run the smoke test");
     }
-    alarm(30);
+    alarm(45);
     int result = 1;
     std::thread worker {[&] {
       result = smoke();

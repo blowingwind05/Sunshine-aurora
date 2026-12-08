@@ -229,8 +229,7 @@ namespace display_device {
     };
 
     const auto before = online_topology();
-    const auto origin = before ? extension_origin(*before, width) : std::nullopt;
-    if (!origin) {
+    if (!before || !extension_origin(*before, width)) {
       return fail(monitor_error::no_active_desktop);
     }
     registry.reap(*before);
@@ -301,25 +300,28 @@ namespace display_device {
     }
 
     const pixel_mode_t configured {width, height, static_cast<double>(refresh_rate)};
-    bool placed = false;
+    std::optional<origin_t> placed;
     const auto deadline = steady_clock::now() + 5s;
     while (steady_clock::now() < deadline) {
       if (const auto online = online_topology()) {
-        if (!layout_preserved(*before, *online, state.native_id, true)) {
+        if (!same_display_set(*before, *online, state.native_id)) {
           return fail(monitor_error::topology_changed);
         }
-        if (const auto *display = online->find(state.native_id)) {
-          if (!placed) {
-            if (!may_configure(*before, *online, state.native_id) || !place_as_extension(state.native_id, *origin)) {
-              return fail(monitor_error::configure);
-            }
-            placed = true;
-          } else if (const auto mode = read_target(*display, configured);
-                     mode && layout_preserved(*before, *online, state.native_id) &&
-                     ready(*display, *origin, width, height, refresh_rate, mode->width, mode->height, mode->refresh_rate)) {
+        const auto *display = online->find(state.native_id);
+        // WindowServer may rearrange the old outputs while it registers the new one.
+        const auto origin = display ? extension_origin(*online, width, state.native_id) : std::nullopt;
+        if (origin) {
+          if (const auto mode = read_target(*display, configured);
+              mode && ready(*display, *origin, width, height, refresh_rate, mode->width, mode->height, mode->refresh_rate)) {
             registry.publish(*state.slot, state.native_id, configured);
             report(monitor_error::none);
             return monitor;
+          }
+          if (!placed || placed->x != origin->x || placed->y != origin->y) {
+            if (!place_as_extension(state.native_id, *origin)) {
+              return fail(monitor_error::configure);
+            }
+            placed = origin;
           }
         }
       }

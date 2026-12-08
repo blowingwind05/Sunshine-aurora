@@ -22,7 +22,7 @@ namespace display_device::mac_virtual_monitor {
            refresh_rate >= 30 && refresh_rate <= 240;
   }
 
-  /** @brief Display state used to recognize an unrelated topology change. */
+  /** @brief Identity, geometry, and activation state of one online display. */
   struct display_t {
     display_id_t id;
     double x, y, width, height;
@@ -54,16 +54,22 @@ namespace display_device::mac_virtual_monitor {
     int x, y;
   };
 
-  /** @brief Compute a safe origin to the right of all existing active displays. */
-  inline std::optional<origin_t> extension_origin(const topology_t &topology, int width) {
+  /**
+   * @brief Compute a safe origin to the right of all other active displays.
+   * @param topology Current WindowServer layout.
+   * @param width Pixel width requested for the new 1x display.
+   * @param new_id ID of the output being placed, or zero before it is created.
+   * @return A placement anchored to the current main display, when available.
+   */
+  inline std::optional<origin_t> extension_origin(const topology_t &topology, int width, display_id_t new_id = 0) {
     const auto *main = topology.find(topology.main);
-    if (!main || !main->active) {
+    if (!main || !main->active || main->id == new_id) {
       return std::nullopt;
     }
     double right = main->x + main->width;
     for (std::size_t i = 0; i < topology.count; ++i) {
       const auto &display = topology.displays[i];
-      if (!display.active) {
+      if (!display.active || display.id == new_id) {
         continue;
       }
       const double edge = display.x + display.width;
@@ -80,30 +86,24 @@ namespace display_device::mac_virtual_monitor {
     return origin_t {static_cast<int>(x), static_cast<int>(y)};
   }
 
-  /** @brief Accept only the original layout plus the new ID and its own temporary mirroring if allowed. */
-  inline bool layout_preserved(const topology_t &before, const topology_t &current, display_id_t new_id, bool allow_new_mirror = false) {
+  /**
+   * @brief Recognize the original online displays and the optional new output by ID.
+   * @param before Snapshot before virtual display registration.
+   * @param current Current WindowServer layout, which may still be rearranging.
+   * @param new_id ID assigned to the new virtual display, or zero for a removal check.
+   * @return Whether the online IDs match this transaction.
+   */
+  inline bool same_display_set(const topology_t &before, const topology_t &current, display_id_t new_id) {
     const auto *added = new_id ? current.find(new_id) : nullptr;
-    if (before.main != current.main || (new_id && before.find(new_id)) || current.count != before.count + (added ? 1 : 0)) {
+    if ((new_id && before.find(new_id)) || (added && added->builtin) || current.count != before.count + (added ? 1 : 0)) {
       return false;
     }
     for (std::size_t i = 0; i < before.count; ++i) {
-      const auto &old = before.displays[i];
-      const auto *now = current.find(old.id);
-      if (!now || now->x != old.x || now->y != old.y || now->width != old.width || now->height != old.height || now->active != old.active || now->builtin != old.builtin || now->mirror_source != old.mirror_source) {
-        return false;
-      }
-      const bool only_new_mirror = allow_new_mirror && added && added->mirror_source == old.id && !old.mirrored && now->mirrored;
-      if (now->mirrored != old.mirrored && !only_new_mirror) {
+      if (!current.find(before.displays[i].id)) {
         return false;
       }
     }
     return true;
-  }
-
-  /** @brief Candidate must be the new non-built-in target, never a preexisting display. */
-  inline bool may_configure(const topology_t &before, const topology_t &current, display_id_t id) {
-    const auto *display = id ? current.find(id) : nullptr;
-    return display && !display->builtin && layout_preserved(before, current, id, true);
   }
 
   /** @brief Confirm extension geometry and the captureable pixel mode before publishing. */
