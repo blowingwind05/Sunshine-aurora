@@ -18,6 +18,8 @@
 #include <zlib.h>
 
 #ifdef _WIN32
+  #include "AuroraHostPrivacyImage.h"
+  #include <mutex>
   #include <windows.h>
 #else
   #include <fcntl.h>
@@ -148,6 +150,8 @@ namespace aurora::privacy_appearance {
     }
 
 #ifdef _WIN32
+    std::mutex curtain_file_mutex;  ///< Serialize decoder file pins with managed replacements and resets.
+
     /** @brief Close a validated Win32 handle at scope exit. */
     struct close_handle {
       void operator()(void *handle) const { CloseHandle(handle); }
@@ -180,6 +184,20 @@ namespace aurora::privacy_appearance {
       }
 
       explicit operator bool() const { return !path.empty(); }
+
+      /** @brief Keep the checked file in place while the Windows decoder opens it by name. */
+      bool load_curtain_image(std::optional<host::PrivacyScreensaverImage> &current) const {
+        const auto image = open_image(GENERIC_READ, FILE_SHARE_READ);
+        if (image.missing) {
+          current.reset();
+          return true;
+        }
+        if (!image.file) return false;
+        auto decoded = host::PrivacyScreensaverImage::load(path);
+        if (!decoded) return false;
+        current = std::move(decoded);
+        return true;
+      }
 
       /** @brief Read only bounded bytes from the opened non-reparse image. */
       result read() const {
@@ -248,9 +266,9 @@ namespace aurora::privacy_appearance {
       }
 
       /** @brief Open the fixed filename as a single-link regular disk file. */
-      opened_image open_image(DWORD access) const {
+      opened_image open_image(DWORD access, DWORD sharing = FILE_SHARE_READ | FILE_SHARE_DELETE) const {
         auto file = owned(CreateFileW((path / image_name).c_str(), access | FILE_READ_ATTRIBUTES,
-          FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+          sharing, nullptr, OPEN_EXISTING,
           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (!file) return {nullptr, 0, GetLastError() == ERROR_FILE_NOT_FOUND};
         BY_HANDLE_FILE_INFORMATION info {};
@@ -383,6 +401,14 @@ namespace aurora::privacy_appearance {
     return false;
   }
 
+#ifdef _WIN32
+  bool load_curtain_image(const fs::path &profile, std::optional<host::PrivacyScreensaverImage> &image) {
+    const std::lock_guard lock {curtain_file_mutex};
+    const profile_directory directory {profile};
+    return directory && directory.load_curtain_image(image);
+  }
+#endif
+
   result read(const fs::path &profile) {
     const profile_directory directory {profile};
     if (!directory) return {};
@@ -397,6 +423,9 @@ namespace aurora::privacy_appearance {
 
   result save(const fs::path &profile, std::string_view png) {
     if (!valid_png(png)) return {status::invalid_image, {}, {}};
+#ifdef _WIN32
+    const std::lock_guard lock {curtain_file_mutex};
+#endif
     const profile_directory directory {profile};
     if (!directory) return {};
     const auto temporary = temporary_name();
@@ -406,6 +435,9 @@ namespace aurora::privacy_appearance {
   }
 
   result reset(const fs::path &profile) {
+#ifdef _WIN32
+    const std::lock_guard lock {curtain_file_mutex};
+#endif
     const profile_directory directory {profile};
     if (!directory || !directory.remove()) return {};
     return {status::default_image, {}, {}};

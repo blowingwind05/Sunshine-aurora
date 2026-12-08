@@ -768,6 +768,11 @@ namespace rtsp_stream {
         return insert_result::cursor_conflict;
       }
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (_session_slots->empty() && aurora::host_service::active()) {
+        aurora::host_service::desktop_access.begin_capture_session();
+      }
+#endif
       _session_slots->emplace(session);
       _active_excludes_cursor = excludes_cursor;
       BOOST_LOG(info) << "New streaming session started [active sessions: "sv << _session_slots->size() << ']';
@@ -893,9 +898,20 @@ namespace rtsp_stream {
           config::aurora_privacy_screensaver ||
           _session_slots->size() != 1) return "unavailable";
       auto &slot = **_session_slots->begin();
-      if (client_cert(slot) != cert || !aurora_privacy_can_control(slot)) return "unavailable";
+      if (client_cert(slot) != cert) return "unavailable";
+      if (!aurora_privacy_can_control(slot)) {
+        if (aurora::host_service::active() && action != aurora_privacy_action::status) {
+          BOOST_LOG(info) << "Aurora service privacy control requires a running encrypted stream with a delivered video frame";
+        }
+        return "unavailable";
+      }
       // Service-side display controls are limited to the authorized ordinary desktop.
-      if (!aurora::host_service::ordinary_desktop_allowed()) return "unavailable";
+      if (!aurora::host_service::ordinary_desktop_allowed()) {
+        if (action != aurora_privacy_action::status) {
+          BOOST_LOG(info) << "Aurora service privacy control requires the ordinary desktop";
+        }
+        return "unavailable";
+      }
       // An exited curtain worker can be started again on the next request without reconnecting.
       if (aurora_privacy_owned(slot) && !display_device::aurora_screensaver_active()) aurora_privacy_release(slot);
 
@@ -916,8 +932,12 @@ namespace rtsp_stream {
         aurora_privacy_release(slot);
         return "off";
       }
-      if (!display_device::aurora_wgc_capture_selected() || !display_device::aurora_screensaver_supported())
+      if (!display_device::aurora_wgc_capture_selected() || !display_device::aurora_screensaver_supported()) {
+        if (aurora::host_service::active()) {
+          BOOST_LOG(info) << "Aurora service privacy requires active ordinary-desktop WGC and capture exclusion support";
+        }
         return confirmed_mode();
+      }
       if (!aurora_displays_restore(slot)) return "unavailable";
       if (!aurora_privacy_acquire(slot)) return confirmed_mode();
 

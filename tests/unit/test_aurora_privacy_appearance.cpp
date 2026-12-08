@@ -16,6 +16,7 @@
 #include <zlib.h>
 
 #ifdef _WIN32
+  #include "src/AuroraHostPrivacyImage.h"
   #include <windows.h>
 #endif
 
@@ -161,6 +162,24 @@ namespace {
   }
 
 #ifdef _WIN32
+  TEST_F(AppearanceProfile, CurtainReloadKeepsLastGoodImageAndHonorsReset) {
+    std::optional<aurora::host::PrivacyScreensaverImage> snapshot;
+    ASSERT_EQ(appearance::save(profile, fixture()).state, status::custom);
+    ASSERT_TRUE(appearance::load_curtain_image(profile, snapshot));
+    ASSERT_TRUE(snapshot);
+    const auto other = root / "other.png";
+    fs::create_hard_link(image, other);
+    EXPECT_FALSE(appearance::load_curtain_image(profile, snapshot));
+    EXPECT_TRUE(snapshot);
+    fs::remove(other);
+    std::ofstream {image, std::ios::binary} << "invalid";
+    EXPECT_FALSE(appearance::load_curtain_image(profile, snapshot));
+    EXPECT_TRUE(snapshot);
+    ASSERT_EQ(appearance::reset(profile).state, status::default_image);
+    EXPECT_TRUE(appearance::load_curtain_image(profile, snapshot));
+    EXPECT_FALSE(snapshot);
+  }
+
   TEST_F(AppearanceProfile, FailedReplacementPreservesOldImage) {
     const auto first = fixture();
     ASSERT_EQ(appearance::save(profile, first).state, status::custom);

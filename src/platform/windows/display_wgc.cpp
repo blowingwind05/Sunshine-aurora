@@ -5,7 +5,6 @@
 // platform includes
 #include <dxgi1_2.h>
 
-#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstring>
@@ -113,7 +112,6 @@ namespace platf::dxgi {
       std::uint64_t id = 0;
       std::int64_t composed_after = 0;
     } service_wgc;
-    std::atomic<bool> wgc_failed = false;  ///< Use DDA for the rest of the worker after a backend or proof failure.
     thread_local const void *service_wgc_reader = nullptr;  ///< The live wrapper calling wgc_capture_t on this thread.
 
     /** @brief Use the same 100 ns system-relative scale as WGC frame timestamps. */
@@ -172,7 +170,7 @@ namespace platf::dxgi {
     capture_e filter_service_frame(ID3D11Texture2D &texture, std::int64_t timestamp) {
       const auto generation = service_wgc_generation();
       std::unique_lock lock {service_wgc.mutex};
-      if (wgc_failed || service_wgc.owner != service_wgc_reader ||
+      if (service_wgc.owner != service_wgc_reader ||
           !aurora::host_service::same_desktop(service_wgc.generation, generation)) return capture_e::reinit;
 
       if (timestamp <= service_wgc.composed_after || service_wgc.stage == probe_state::paused ||
@@ -220,12 +218,14 @@ namespace platf::dxgi {
         if (!allowed()) return capture_e::reinit;
         const auto apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) {
-          wgc_failed = true;
+          aurora::host_service::desktop_access.defer_wgc(admitted, true);
+          BOOST_LOG(warning) << "Aurora service WGC could not initialize COM on the capture thread";
           return capture_e::reinit;
         }
         const auto uninitialize = util::fail_guard([&] { if (SUCCEEDED(apartment)) CoUninitialize(); });
         {
           const std::lock_guard lock {service_wgc.mutex};
+          ++service_wgc.id;  // Retire outstanding curtain requests from the previous reader.
           service_wgc.owner = this;
           service_wgc.generation = admitted;
           service_wgc.output = output_bounds;
@@ -245,7 +245,7 @@ namespace platf::dxgi {
         started = clock::now();
         const auto status = Capture::capture(push, pull, cursor);
         if (status == capture_e::error && allowed()) {
-          wgc_failed = true;
+          aurora::host_service::desktop_access.defer_wgc(admitted, true);
           BOOST_LOG(warning) << "Aurora service WGC lost capture; using desktop duplication";
         }
         return status;
@@ -267,8 +267,8 @@ namespace platf::dxgi {
           }
           image->service_generation = admitted;
         } else if (!got_frame && status == capture_e::timeout && clock::now() - started >= 1200ms) {
-          wgc_failed = true;
-          BOOST_LOG(warning) << "Aurora service WGC produced no initial sample; using desktop duplication";
+          aurora::host_service::desktop_access.defer_wgc(admitted, true);
+          BOOST_LOG(warning) << "Aurora service WGC timed out waiting 1200 ms for its first frame; using desktop duplication";
           return capture_e::reinit;
         }
         return status;
@@ -277,7 +277,7 @@ namespace platf::dxgi {
     private:
       /** @brief Compare with the same generation policy used by service DDA and transport. */
       bool allowed() const {
-        return !wgc_failed && aurora::host_service::same_desktop(admitted, service_wgc_generation());
+        return aurora::host_service::same_desktop(admitted, service_wgc_generation());
       }
 
       std::uint64_t admitted = 0;  ///< Ordinary desktop generation that opened this backend.
@@ -288,27 +288,27 @@ namespace platf::dxgi {
   }
 
   bool service_wgc_enabled() {
-    return !wgc_failed && service_wgc_generation();
+    return service_wgc_generation() != 0;
   }
 
   bool service_wgc_ready() {
     const auto generation = service_wgc_generation();
     const std::lock_guard lock {service_wgc.mutex};
-    return !wgc_failed && service_wgc.owner && service_wgc.received_frame &&
+    return service_wgc.owner && service_wgc.received_frame &&
            aurora::host_service::same_desktop(service_wgc.generation, generation);
   }
 
   bool service_wgc_privacy_verified() {
     const auto generation = service_wgc_generation();
     const std::lock_guard lock {service_wgc.mutex};
-    return !wgc_failed && service_wgc.owner && service_wgc.stage == probe_state::verified &&
+    return service_wgc.owner && service_wgc.stage == probe_state::verified &&
            aurora::host_service::same_desktop(service_wgc.generation, generation);
   }
 
   std::optional<wgc_privacy_probe> begin_wgc_privacy_probe() {
     const auto generation = service_wgc_generation();
     const std::lock_guard lock {service_wgc.mutex};
-    if (wgc_failed || !service_wgc.owner || !service_wgc.received_frame || service_wgc.stage != probe_state::idle ||
+    if (!service_wgc.owner || !service_wgc.received_frame || service_wgc.stage != probe_state::idle ||
         !aurora::host_service::same_desktop(service_wgc.generation, generation)) return std::nullopt;
     service_wgc.stage = probe_state::paused;
     return wgc_privacy_probe {++service_wgc.id, probe_rectangle(service_wgc.output)};
@@ -344,7 +344,7 @@ namespace platf::dxgi {
       service_wgc.stage = probe_state::verified;
       return true;
     }
-    wgc_failed = true;
+    aurora::host_service::desktop_access.defer_wgc(generation, true);
     BOOST_LOG(warning) << "Aurora service WGC could not verify curtain exclusion; using desktop duplication";
     return false;
   }
@@ -357,8 +357,13 @@ namespace platf::dxgi {
   }
 
   std::shared_ptr<display_t> open_service_wgc(mem_type_e type, const std::string &name, const ::video::config_t &config) {
+    if (config.aurora_client_cursor || !display_device::aurora_service_wgc_available()) return {};
+    if (config.dynamicRange) {
+      BOOST_LOG(info) << "Aurora service uses desktop duplication for an HDR capture request";
+      return {};
+    }
     const auto generation = service_wgc_generation();
-    if (!generation || wgc_failed || config.dynamicRange || config.aurora_client_cursor) return {};
+    if (!generation) return {};
     if (type == mem_type_e::dxgi) {
       auto display = std::make_shared<service_wgc_display_t<display_wgc_vram_t>>();
       if (display->open(generation, name, config)) return display;
@@ -369,7 +374,7 @@ namespace platf::dxgi {
       return {};
     }
     if (aurora::host_service::same_desktop(generation, service_wgc_generation())) {
-      wgc_failed = true;
+      aurora::host_service::desktop_access.defer_wgc(generation, false);
       BOOST_LOG(warning) << "Aurora service WGC could not open the ordinary desktop; using desktop duplication";
     }
     return {};

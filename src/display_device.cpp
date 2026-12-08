@@ -35,6 +35,7 @@
   #include <display_device/windows/win_display_device.h>
   #if defined(AURORA_SUNSHINE_HOST)
     #include "AuroraHostPrivacyOverlay.h"
+    #include "aurora_privacy_appearance.h"
     #include "platform/windows/display_wgc.h"
     #include <atomic>
     #include <display_device/windows/win_api_utils.h>
@@ -1193,7 +1194,7 @@ namespace display_device {
       std::mutex mutex;
       unsigned sessions = 0;
       std::atomic<bool> visible = false;
-      std::atomic<unsigned> artwork_revision = 0;  ///< Redraw requests for the standard curtain worker.
+      std::atomic<unsigned> artwork_revision = 0;  ///< Redraw requests for the native curtain windows.
       std::jthread worker;
       std::unique_ptr<aurora::host::PrivacyTestOverlay> test_overlay;
 
@@ -1239,14 +1240,10 @@ namespace display_device {
           return;
         }
         const auto unregister = util::fail_guard([&] { UnregisterClassW(curtain_class, instance); });
-        // Service mode only paints the built-in template. It has no artwork input.
-        std::filesystem::path profile;
-        std::optional<aurora::host::PrivacyScreensaverImage> image;
+        const auto &profile = platf::aurora_profile();
         auto artwork_revision = curtain.artwork_revision.load();
-        if (!service) {
-          profile = platf::aurora_profile();
-          image = aurora::host::PrivacyScreensaverImage::load(profile);
-        }
+        std::optional<aurora::host::PrivacyScreensaverImage> image;
+        aurora::privacy_appearance::load_curtain_image(profile, image);
         std::vector<HWND> windows;
         windows.reserve(monitors->size());
         const auto close_windows = util::fail_guard([&] {
@@ -1258,7 +1255,7 @@ namespace display_device {
           const auto &rect = monitor.rectangle;
           const auto window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, curtain_class,
             L"Aurora Privacy Screen", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left,
-            rect.bottom - rect.top, nullptr, nullptr, instance, &image);
+            rect.bottom - rect.top, nullptr, nullptr, instance, service ? nullptr : &image);
           if (!window) {
             BOOST_LOG(warning) << "Aurora could not create a privacy screen window: " << GetLastError();
             return;
@@ -1286,7 +1283,10 @@ namespace display_device {
         });
         if (service) {
           probe = platf::dxgi::begin_wgc_privacy_probe();
-          if (!probe) return;
+          if (!probe) {
+            BOOST_LOG(warning) << "Aurora service curtain requires an active WGC reader with a current frame";
+            return;
+          }
           window_class.lpfnWndProc = curtain_reference_proc;
           window_class.lpszClassName = reference_class;
           registered_reference = RegisterClassW(&window_class) != 0;
@@ -1335,6 +1335,11 @@ namespace display_device {
           if (!captured || reference || FAILED(DwmFlush())) return;
           proof_completed = platf::dxgi::finish_wgc_privacy_probe(*probe, true);
           if (!proof_completed) return;
+          // Keep all user pixels out of the reference check. Repaint the same excluded HWNDs after proof.
+          for (const auto window : windows) {
+            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&image));
+            InvalidateRect(window, nullptr, FALSE);
+          }
         }
 
         curtain.visible = true;
@@ -1351,12 +1356,9 @@ namespace display_device {
             return;
           }
           const auto requested_revision = curtain.artwork_revision.load();
-          if (!service && requested_revision != artwork_revision) {
+          if (requested_revision != artwork_revision) {
             artwork_revision = requested_revision;
-            auto replacement = aurora::host::PrivacyScreensaverImage::load(profile);
-            std::error_code error;
-            if (replacement || (!std::filesystem::exists(profile / "privacy-screensaver.png", error) && !error)) {
-              image = std::move(replacement);
+            if (aurora::privacy_appearance::load_curtain_image(profile, image)) {
               for (const auto window : windows) InvalidateRect(window, nullptr, FALSE);
             }
           }
@@ -1434,9 +1436,9 @@ namespace display_device {
   }
 
   bool aurora_screensaver_refresh_artwork() {
-    if (aurora::host_service::active()) return false;
     std::lock_guard lock {curtain.mutex};
     if (!curtain.sessions || curtain.test_overlay || !curtain.visible.load()) return false;
+    if (aurora::host_service::active() && !platf::dxgi::service_wgc_privacy_verified()) return false;
     ++curtain.artwork_revision;
     return true;
   }

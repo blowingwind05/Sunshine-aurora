@@ -9,6 +9,14 @@
 #include <string>
 #include <string_view>
 
+#ifdef _WIN32
+  #include <optional>
+
+namespace aurora::host {
+  class PrivacyScreensaverImage;
+}
+#endif
+
 namespace aurora::privacy_appearance {
   inline constexpr std::size_t max_png_bytes = 8 * 1024 * 1024;  ///< Maximum uploaded or stored PNG size.
   inline constexpr unsigned max_png_edge = 4096;  ///< Maximum width or height in pixels.
@@ -29,6 +37,16 @@ namespace aurora::privacy_appearance {
 
   /** @brief Read the fixed PNG in the authorized host profile. */
   result read(const std::filesystem::path &profile);
+
+#ifdef _WIN32
+  /**
+   * @brief Load local curtain artwork while the profile and image are pinned against redirection.
+   * @param profile Managed host profile directory.
+   * @param image Current snapshot. A missing file clears it, and a failed load preserves it.
+   * @return Whether the snapshot reflects a successful load or a clean absence.
+   */
+  bool load_curtain_image(const std::filesystem::path &profile, std::optional<host::PrivacyScreensaverImage> &image);
+#endif
 
   /** @brief Validate a PNG and atomically save it in the authorized host profile. */
   result save(const std::filesystem::path &profile, std::string_view png);

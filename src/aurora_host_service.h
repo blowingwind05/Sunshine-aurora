@@ -41,15 +41,38 @@ namespace aurora::host_service {
     /**
      * @brief Sample authorization in order with capture invalidation.
      * @param read_desktop Callable returning the desktop admitted by the runtime.
+     * @param for_wgc Also apply the current WGC failure backoff.
      * @return Current generation when allowed, or zero while denied.
      */
     template<class ReadDesktop>
-    std::uint64_t observe(ReadDesktop read_desktop) {
+    std::uint64_t observe(ReadDesktop read_desktop, bool for_wgc = false) {
       std::lock_guard lock {mutex};
       const auto current = read_desktop();
-      if (previous != desktop_kind::Denied && current != previous) ++generation;
+      if (previous != desktop_kind::Denied && current != previous) {
+        ++generation;
+        wgc_deferred_through = 0;
+      }
       previous = current;
-      return current == desktop_kind::Denied ? 0 : generation;
+      return current == desktop_kind::Denied || (for_wgc && generation <= wgc_deferred_through) ? 0 : generation;
+    }
+
+    /**
+     * @brief Fall back to desktop duplication for this capture attempt.
+     * @param failed Generation at acquisition, so a stale worker cannot affect a fresh attempt.
+     * @param reinitializing A running capture will retire its generation before opening the fallback.
+     */
+    void defer_wgc(std::uint64_t failed, bool reinitializing) {
+      std::lock_guard lock {mutex};
+      if (failed == generation && wgc_deferred_through <= failed) {
+        wgc_deferred_through = failed + (reinitializing ? 1 : 0);
+      }
+    }
+
+    /** @brief Give the first admitted stream a fresh backend attempt after startup probes or a previous stream. */
+    void begin_capture_session() {
+      std::lock_guard lock {mutex};
+      ++generation;
+      wgc_deferred_through = 0;
     }
 
     /** @brief Retire a lost capture even when the runtime still allows the desktop. */
@@ -61,6 +84,7 @@ namespace aurora::host_service {
   private:
     std::mutex mutex;  ///< Serialize policy observations and capture invalidation.
     std::uint64_t generation = 1;  ///< Nonzero identifier for the current desktop generation.
+    std::uint64_t wgc_deferred_through = 0;  ///< Last capture generation reserved for DDA fallback.
     desktop_kind previous = desktop_kind::Denied;  ///< Last observed runtime decision.
   };
 

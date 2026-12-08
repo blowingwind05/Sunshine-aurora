@@ -1183,11 +1183,8 @@ namespace nvhttp {
     std::ostringstream data;
 
     pt::write_xml(data, tree);
-    response->write(data.str());
-
-    *response
-      << "HTTP/1.1 404 NOT FOUND\r\n"
-      << data.str();
+    response->write(SimpleWeb::StatusCode::client_error_not_found, data.str(),
+                    {{"Content-Type", "application/xml; charset=utf-8"}, {"Connection", "close"}});
 
     response->close_connection_after_response = true;
   }
@@ -2613,6 +2610,7 @@ namespace nvhttp {
     const auto authorized = [](auto handler) { return handler; };
 #endif
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
+    https_server.default_resource["POST"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = authorized(serverinfo<SunshineHTTPS>);
     https_server.resource["^/applist$"]["GET"] = authorized(applist);
     https_server.resource["^/appasset$"]["GET"] = authorized(appasset);
@@ -2621,15 +2619,6 @@ namespace nvhttp {
       https_server.resource["^/pair$"]["GET"] = authorized([](auto resp, auto req) {
         pair<SunshineHTTPS>(resp, req);
       });
-#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
-      const auto appearance = [&https_server](resp_https_t response, req_https_t request) {
-        aurora_privacy_appearance(https_server, response, request);
-      };
-      https_server.resource["^/aurora-privacy-appearance$"]["GET"] = appearance;
-      https_server.resource["^/aurora-privacy-appearance$"]["POST"] = appearance;
-      // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
-      https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
-#endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
       https_server.resource["^/aurora-power$"]["POST"] = authorized(aurora_power);
       https_server.resource["^/aurora-power$"]["GET"] = [](resp_https_t resp, req_https_t) {
@@ -2642,6 +2631,14 @@ namespace nvhttp {
 #endif
     }
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    const auto appearance = [&https_server](resp_https_t response, req_https_t request) {
+      aurora_privacy_appearance(https_server, response, request);
+    };
+    https_server.resource["^/aurora-privacy-appearance$"]["GET"] = appearance;
+    https_server.resource["^/aurora-privacy-appearance$"]["POST"] = appearance;
+    // Simple-Web-Server buffers request bodies before invoking a route. Leave room for HTTP framing.
+    https_server.config.max_request_streambuf_size = aurora::privacy_appearance::max_png_bytes + 16 * 1024;
+
     const auto display_request = [&https_server](resp_https_t response, req_https_t request) {
       aurora_session_displays(https_server, response, request);
     };
@@ -2704,6 +2701,7 @@ namespace nvhttp {
     https_server.config.port = port_https;
 
     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
+    http_server.default_resource["POST"] = not_found<SimpleWeb::HTTP>;
     http_server.resource["^/serverinfo$"]["GET"] = serverinfo<SimpleWeb::HTTP>;
     if (!host_service) {
       http_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {

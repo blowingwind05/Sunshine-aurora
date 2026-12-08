@@ -26,14 +26,14 @@ namespace platf {
 }
 
 namespace platf::dxgi {
-  /** @brief Return the existing authorized generation only while Default owns input. */
+  /** @brief Return the current capture generation only while Default owns input and WGC may run. */
   inline std::uint64_t service_wgc_generation() {
     if (!aurora::host_service::active()) return 0;
     auto desktop = aurora::host_service::desktop_kind::Denied;
     const auto generation = aurora::host_service::desktop_access.observe([&] {
       desktop = auroraHostServiceDesktop();
       return desktop;
-    });
+    }, true);
     return desktop == aurora::host_service::desktop_kind::Ordinary ? generation : 0;
   }
 

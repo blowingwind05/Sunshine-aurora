@@ -1090,9 +1090,7 @@ namespace platf {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     const bool service = aurora::host_service::active();
     if (service && !config.aurora_client_cursor) {
-      if (display_device::aurora_service_wgc_available()) {
-        if (auto capture = dxgi::open_service_wgc(hwdevice_type, display_name, config)) return capture;
-      }
+      if (auto capture = dxgi::open_service_wgc(hwdevice_type, display_name, config)) return capture;
       // Locked/denied desktops cannot carry an ordinary-desktop curtain proof.
       // An ordinary DDA fallback also waits for any service curtain to close.
       display_device::aurora_release_service_curtain();
