@@ -1170,10 +1170,43 @@ namespace display_device {
         const auto image = reinterpret_cast<const std::optional<aurora::host::PrivacyScreensaverImage> *>(
           GetWindowLongPtrW(window, GWLP_USERDATA));
         if (!image || !*image || !(*image)->paint(dc, bounds)) {
-          FillRect(dc, &bounds, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+          const int width = bounds.right - bounds.left;
+          const int height = bounds.bottom - bounds.top;
+          bool painted_gradient = false;
+          if (width > 0 && height > 0) {
+            std::vector<std::uint32_t> row(static_cast<std::size_t>(width));
+            const int span = width > 1 ? width - 1 : 1;
+            for (int x = 0; x < width; ++x) {
+              const std::uint32_t r = 9u + static_cast<std::uint32_t>((23 * x + span / 2) / span);
+              const std::uint32_t g = 23u + static_cast<std::uint32_t>((71 * x + span / 2) / span);
+              const std::uint32_t b = 46u + static_cast<std::uint32_t>((71 * x + span / 2) / span);
+              row[static_cast<std::size_t>(x)] = (r << 16) | (g << 8) | b;
+            }
+            BITMAPINFO dib {};
+            dib.bmiHeader.biSize = sizeof(dib.bmiHeader);
+            dib.bmiHeader.biWidth = width;
+            dib.bmiHeader.biHeight = -1;
+            dib.bmiHeader.biPlanes = 1;
+            dib.bmiHeader.biBitCount = 32;
+            dib.bmiHeader.biCompression = BI_RGB;
+            const int lines = StretchDIBits(dc, bounds.left, bounds.top, width, height,
+              0, 0, width, 1, row.data(), &dib, DIB_RGB_COLORS, SRCCOPY);
+            painted_gradient = lines != 0 && lines != static_cast<int>(GDI_ERROR);
+          }
+          if (!painted_gradient) {
+            SetDCBrushColor(dc, RGB(9, 23, 46));
+            FillRect(dc, &bounds, reinterpret_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+          }
+          const int dpi = static_cast<int>(GetDpiForWindow(window));
+          const int font_size = MulDiv(54, dpi > 0 ? dpi : 96, 96);
+          const HFONT font = CreateFontW(-font_size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+          const HGDIOBJ previous = font ? SelectObject(dc, font) : nullptr;
           SetBkMode(dc, TRANSPARENT);
-          SetTextColor(dc, RGB(188, 203, 222));
-          DrawTextW(dc, L"Aurora  |  隐私屏保", -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+          SetTextColor(dc, RGB(255, 255, 255));
+          DrawTextW(dc, L"Aurora", -1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+          if (previous) SelectObject(dc, previous);
+          if (font) DeleteObject(font);
         }
         EndPaint(window, &paint);
         return 0;

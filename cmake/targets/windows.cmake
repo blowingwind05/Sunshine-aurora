@@ -6,13 +6,14 @@ target_sources(sunshine PRIVATE $<TARGET_OBJECTS:sunshine_rc_object>)
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Windowsapp.lib)
 
 if(AURORA_SUNSHINE_HOST)
-    set(aurora_session_display_sources
+    set(aurora_windows_sources
         "${CMAKE_SOURCE_DIR}/src/aurora_session_displays.cpp"
+        "${CMAKE_SOURCE_DIR}/src/platform/windows/aurora_service_wgc_worker.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/windows/aurora_session_displays.cpp")
-    target_sources(${sunshine_engine_target} PRIVATE ${aurora_session_display_sources})
-    list(APPEND SUNSHINE_TARGET_FILES ${aurora_session_display_sources})
-    # The managed runtime checks the interactive user's session and lock state.
-    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib shell32 ole32 uuid advapi32 powrprof)
+    target_sources(${sunshine_engine_target} PRIVATE ${aurora_windows_sources})
+    list(APPEND SUNSHINE_TARGET_FILES ${aurora_windows_sources})
+    # WGC launches with the interactive user's token and environment.
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib shell32 ole32 uuid advapi32 powrprof userenv)
 else()
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES Wtsapi32.lib version.lib)
 endif()

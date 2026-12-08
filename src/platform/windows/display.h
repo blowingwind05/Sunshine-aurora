@@ -20,6 +20,10 @@
 #include "src/video.h"
 
 namespace platf::dxgi {
+#ifdef AURORA_SUNSHINE_HOST
+  class service_wgc_proxy;
+#endif
+
   extern const char *format_str[];
 
   // Add D3D11_CREATE_DEVICE_DEBUG here to enable the D3D11 debug runtime.
@@ -718,6 +722,9 @@ namespace platf::dxgi {
     SRWLOCK frame_lock = SRWLOCK_INIT;
     CONDITION_VARIABLE frame_present_cv;
     bool excludes_cursor = false;  ///< The verified cursor exclusion setting for this capture session.
+#ifdef AURORA_SUNSHINE_HOST
+    std::unique_ptr<service_wgc_proxy> service_proxy;  ///< User-session capture for the service's ordinary desktop.
+#endif
 
     bool create_session(ID3D11Device *device, HMONITOR monitor, DXGI_FORMAT format);
     bool exclude_cursor();
@@ -734,11 +741,11 @@ namespace platf::dxgi {
 #endif
 
     /**
-     * @brief Initialize D3D cursor rendering resources for GPU capture.
+     * @brief Initialize WGC on the selected monitor, using a user-session worker in service mode.
      *
-     * @param display Display object or identifier associated with the operation.
-     * @param config Configuration values to apply.
-     * @return 0 on success; nonzero or negative platform status on failure.
+     * @param display Display that owns the selected output and the capture device.
+     * @param config Stream format and cursor mode to apply.
+     * @return Zero on success, or minus one on failure.
      */
     int init(display_base_t *display, const ::video::config_t &config);
     /**
@@ -746,7 +753,7 @@ namespace platf::dxgi {
      *
      * @param timeout Maximum time to wait for the operation.
      * @param out Output object populated by the operation.
-     * @param out_time QPC timestamp associated with the acquired frame.
+     * @param out_time WGC SystemRelativeTime of the acquired frame in 100 ns ticks.
      * @return Capture status for the frame acquisition attempt.
      */
     capture_e next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, uint64_t &out_time);

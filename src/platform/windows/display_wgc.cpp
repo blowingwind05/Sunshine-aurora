@@ -17,6 +17,7 @@
 #include "src/logging.h"
 #ifdef AURORA_SUNSHINE_HOST
   #include "aurora_capture_desktop.h"
+  #include "aurora_service_wgc_worker.h"
   #include "display_wgc.h"
   #include "src/config.h"
   #include "src/display_device.h"
@@ -386,6 +387,9 @@ namespace platf::dxgi {
   }
 
   wgc_capture_t::~wgc_capture_t() {
+#ifdef AURORA_SUNSHINE_HOST
+    service_proxy.reset();
+#endif
     const auto close = [](const auto &object) {
       try {
         if (object) object.Close();
@@ -458,6 +462,18 @@ namespace platf::dxgi {
 #endif
 
     display->capture_format = config.dynamicRange ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+#ifdef AURORA_SUNSHINE_HOST
+    if (service) {
+      auto proxy = std::make_unique<service_wgc_proxy>();
+      if (proxy->init(display, output_desc, display->capture_format, config.aurora_client_cursor) ||
+          !aurora::host_service::same_desktop(capture_generation, service_wgc_generation())) {
+        return -1;
+      }
+      excludes_cursor = config.aurora_client_cursor;
+      service_proxy = std::move(proxy);
+      return 0;
+    }
+#endif
     if (!create_session(display->device.get(), output_desc.Monitor, display->capture_format)) {
       return -1;
     }
@@ -486,19 +502,7 @@ namespace platf::dxgi {
       BOOST_LOG(warning) << "Screen capture may be capped to 60fps on this device for this release of Windows: failed to set MinUpdateInterval: [0x"sv << util::hex(e.code()).to_string_view() << ']';
     }
     try {
-#ifdef AURORA_SUNSHINE_HOST
-      if (service) {
-        if (!aurora::host_service::same_desktop(capture_generation, service_wgc_generation())) return -1;
-        frame_pool.FrameArrived([this, capture_generation](const auto &sender, const auto &args) {
-          if (aurora::host_service::same_desktop(capture_generation, service_wgc_generation())) {
-            on_frame_arrived(sender, args);
-          }
-        });
-      } else
-#endif
-      {
-        frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
-      }
+      frame_pool.FrameArrived({this, &wgc_capture_t::on_frame_arrived});
       capture_session.StartCapture();
     } catch (winrt::hresult_error &e) {
       BOOST_LOG(error) << "Screen capture is not supported on this device for this release of Windows: failed to start capture: [0x"sv << util::hex(e.code()).to_string_view() << ']';
@@ -513,11 +517,6 @@ namespace platf::dxgi {
    * Acquire a read-write lock, make the produced frame available to the capture thread, then wake the capture thread.
    */
   void wgc_capture_t::on_frame_arrived(winrt::Direct3D11CaptureFramePool const &sender, winrt::IInspectable const &) {
-#ifdef AURORA_SUNSHINE_HOST
-    const bool service = aurora::host_service::active();
-    const auto generation = service_wgc_generation();
-    if (service && !generation) return;
-#endif
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame {nullptr};
     try {
       frame = sender.TryGetNextFrame();
@@ -525,9 +524,6 @@ namespace platf::dxgi {
       BOOST_LOG(warning) << "Failed to capture frame: "sv << e.code();
       return;
     }
-#ifdef AURORA_SUNSHINE_HOST
-    if (service && !aurora::host_service::same_desktop(generation, service_wgc_generation())) return;
-#endif
     if (frame != nullptr) {
       AcquireSRWLockExclusive(&frame_lock);
       if (produced_frame) {
@@ -545,6 +541,26 @@ namespace platf::dxgi {
    * If not available, the capture thread blocks until one is, or the wait times out.
    */
   capture_e wgc_capture_t::next_frame(std::chrono::milliseconds timeout, ID3D11Texture2D **out, uint64_t &out_time) {
+#ifdef AURORA_SUNSHINE_HOST
+    if (service_proxy) {
+      ID3D11Texture2D *texture_ptr = nullptr;
+      std::uint64_t timestamp = 0;
+      const auto status = service_proxy->next_frame(timeout, &texture_ptr, timestamp);
+      texture2d_t texture {texture_ptr};
+      if (status != capture_e::ok) {
+        return status;
+      }
+      if (service_wgc_reader) {
+        const auto filtered = filter_service_frame(*texture, static_cast<std::int64_t>(timestamp));
+        if (filtered != capture_e::ok) {
+          return filtered;
+        }
+      }
+      out_time = timestamp;
+      *out = texture.release();
+      return capture_e::ok;
+    }
+#endif
     // this CONSUMER runs in the capture thread
     release_frame();
 
@@ -573,12 +589,6 @@ namespace platf::dxgi {
         return capture_e::error;
       }
       const auto timestamp = consumed_frame.SystemRelativeTime().count();
-#ifdef AURORA_SUNSHINE_HOST
-      if (service_wgc_reader) {
-        const auto status = filter_service_frame(*texture, timestamp);
-        if (status != capture_e::ok) return status;
-      }
-#endif
       out_time = timestamp;
       *out = texture.release();
       return capture_e::ok;
@@ -601,6 +611,12 @@ namespace platf::dxgi {
       return 0;
     }
 
+#ifdef AURORA_SUNSHINE_HOST
+    if (service_proxy) {
+      service_proxy->set_cursor_visible(x);
+      return 0;
+    }
+#endif
     try {
       if (capture_session.IsCursorCaptureEnabled() != x) {
         capture_session.IsCursorCaptureEnabled(x);
