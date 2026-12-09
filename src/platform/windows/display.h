@@ -738,6 +738,19 @@ namespace platf::dxgi {
 #ifdef AURORA_SUNSHINE_HOST
     /** @brief Verify cursor exclusion on a WGC session without starting capture. */
     static bool can_exclude_cursor(ID3D11Device *device, HMONITOR monitor);
+
+    /**
+     * @brief Register verified cursor exclusion for the lifetime of a live capture loop.
+     * @param capture Runs the capture loop.
+     * @return The capture loop's final status.
+     */
+    capture_e track_cursor_mode(const std::function<capture_e()> &capture);
+
+    /**
+     * @brief Apply the curtain's physical-cursor preference to this capture's service worker.
+     * @param hide Whether to hide the physical system cursor.
+     */
+    void set_hide_physical_cursor(bool hide);
 #endif
 
     /**
@@ -779,6 +792,10 @@ namespace platf::dxgi {
     wgc_capture_t dup;
 
   public:
+#ifdef AURORA_SUNSHINE_HOST
+    /** @copydoc display_t::capture */
+    capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *cursor) override;
+#endif
     /**
      * @brief Initialize shared D3D capture resources for a GPU frame.
      *
@@ -812,6 +829,10 @@ namespace platf::dxgi {
     wgc_capture_t dup;
 
   public:
+#ifdef AURORA_SUNSHINE_HOST
+    /** @copydoc display_t::capture */
+    capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *cursor) override;
+#endif
     /**
      * @brief Initialize Windows Graphics Capture frame-pool resources.
      *

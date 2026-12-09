@@ -33,6 +33,20 @@ namespace rtsp_stream {
   void aurora_session_safety_shutdown();
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+  /** @brief Result of checking access to the streaming desktop's cursor. */
+  enum class cursor_shape_access {
+    allowed,  ///< The certificate owns the sole running stream.
+    forbidden,  ///< The certificate does not uniquely own the running capture.
+    unavailable,  ///< There is no running stream, or its desktop is denied.
+  };
+
+  /**
+   * @brief Check whether a verified certificate can read the cursor of the sole running stream.
+   * @param cert Verified peer certificate in PEM form.
+   * @return The access status and, on success, an opaque identity for reconnect-safe long polling.
+   */
+  std::pair<cursor_shape_access, std::shared_ptr<const void>> aurora_cursor_shape_authorized(std::string_view cert);
+
   /**
    * @brief Dispatch an HTTPS command to the sole running session owned by the exact TLS certificate.
    * @param cert Verified peer certificate in PEM form.

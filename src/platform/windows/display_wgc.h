@@ -46,6 +46,18 @@ namespace platf::dxgi {
   /** @brief Whether the current live capture has confirmed exclusion for the shown curtain. */
   bool service_wgc_privacy_verified();
 
+  /**
+   * @brief Set the curtain's physical-cursor preference on the live cursorless service worker.
+   * @param hide Whether the visible privacy curtain requests a hidden physical cursor.
+   */
+  void set_service_wgc_hide_physical_cursor(bool hide);
+
+  /**
+   * @brief Check whether the live desktop WGC capture has verified cursor exclusion.
+   * @return Whether the active in-process capture excludes the cursor.
+   */
+  bool wgc_excludes_cursor();
+
   /** @brief One short exclusion check on the monitor actually being streamed. */
   struct wgc_privacy_probe {
     static constexpr int side = 16;  ///< Width and height of the test region in device pixels.

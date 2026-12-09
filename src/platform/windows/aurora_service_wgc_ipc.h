@@ -13,7 +13,7 @@
 #include <type_traits>
 
 namespace aurora::service_wgc_ipc {
-  constexpr std::uint32_t kProtocolVersion = 1;  ///< Version of the mapped state layout.
+  constexpr std::uint32_t kProtocolVersion = 2;  ///< Version of the mapped state layout.
   constexpr std::size_t kSlotCount = 2;  ///< Number of shared textures in the ring.
   constexpr std::size_t kChannelHexLen = 32;  ///< Length of the randomly generated channel ID.
 
@@ -201,6 +201,7 @@ namespace aurora::service_wgc_ipc {
     std::uint32_t requested_format;  ///< Desired DXGI_FORMAT set by the host.
     std::uint32_t exclude_cursor;  ///< Permanently exclude the cursor when set to one.
     std::atomic<std::uint32_t> cursor_visible;  ///< Host cursor preference when exclusion is disabled.
+    std::atomic<std::uint32_t> hide_physical_cursor;  ///< Privacy curtain preference when exclusion is enabled.
     std::atomic<std::int32_t> init_hresult;  ///< Worker startup result, written before signaling ready.
     std::atomic<std::uint32_t> active_width;  ///< Width of initialized shared textures.
     std::atomic<std::uint32_t> active_height;  ///< Height of initialized shared textures.
@@ -216,4 +217,13 @@ namespace aurora::service_wgc_ipc {
   static_assert(std::atomic<std::uint64_t>::is_always_lock_free && std::atomic<std::int64_t>::is_always_lock_free);
   static_assert(std::atomic<std::uint32_t>::is_always_lock_free && std::atomic<std::int32_t>::is_always_lock_free);
   static_assert(sizeof(SharedState) <= 4096);
+
+  /**
+   * @brief Read the physical cursor request only for capture that permanently excludes the cursor.
+   * @param state Shared state initialized by the host.
+   * @return Whether the user-session worker should hide the physical cursor.
+   */
+  inline bool physical_cursor_hide_requested(const SharedState &state) {
+    return state.exclude_cursor != 0 && state.hide_physical_cursor.load(std::memory_order_relaxed) != 0;
+  }
 }  // namespace aurora::service_wgc_ipc

@@ -780,6 +780,31 @@ namespace rtsp_stream {
     }
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    /** @brief Identify the sole running stream and check its certificate and desktop policy. */
+    std::pair<cursor_shape_access, std::shared_ptr<const void>> cursor_shape_authorized(std::string_view cert) {
+      using namespace stream::session;
+      const auto lock = _session_slots.lock();
+      std::shared_ptr<stream::session_t> running;
+      for (const auto &slot : *_session_slots) {
+        if (state(*slot) == state_e::RUNNING) {
+          if (running) {
+            return {cursor_shape_access::forbidden, {}};
+          }
+          running = slot;
+        }
+      }
+      if (!running) {
+        return {cursor_shape_access::unavailable, {}};
+      }
+      if (cert.empty() || cert != client_cert(*running)) {
+        return {cursor_shape_access::forbidden, {}};
+      }
+      if (!aurora::host_service::ordinary_desktop_allowed()) {
+        return {cursor_shape_access::unavailable, {}};
+      }
+      return {cursor_shape_access::allowed, std::move(running)};
+    }
+
     /** @brief Hold topology ownership across commands and prevent new shared-capture admission. */
     aurora::session_display::result session_displays(std::string_view cert,
       const aurora::session_display::command &request, const std::function<bool()> &authorize) {
@@ -1029,6 +1054,10 @@ namespace rtsp_stream {
   rtsp_server_t server {};  ///< Singleton RTSP server used by GameStream launch sessions.
 
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+  std::pair<cursor_shape_access, std::shared_ptr<const void>> aurora_cursor_shape_authorized(std::string_view cert) {
+    return server.cursor_shape_authorized(cert);
+  }
+
   aurora::session_display::result aurora_session_displays(std::string_view cert,
     const aurora::session_display::command &request, const std::function<bool()> &authorize) {
     return server.session_displays(cert, request, authorize);

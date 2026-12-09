@@ -13,6 +13,9 @@
 
 // platform includes
 #ifdef __APPLE__
+  #ifdef AURORA_SUNSHINE_HOST
+    #include <CoreFoundation/CoreFoundation.h>
+  #endif
   #include <mach-o/dyld.h>
 #endif
 #ifdef __linux__
@@ -173,9 +176,18 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 #endif
 
   if (!run_loop) {
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+    // Keep the main dispatch queue available for AppKit cursor sampling in headless host builds.
+    while (!shutdown_event->peek()) {
+      if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false) == kCFRunLoopRunFinished) {
+        shutdown_event->view(16ms);
+      }
+    }
+#else
     BOOST_LOG(info) << "No main thread features enabled, skipping event loop"sv;
     // Wait for shutdown
     shutdown_event->view();
+#endif
     return;
   }
 

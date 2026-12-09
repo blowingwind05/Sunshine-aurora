@@ -22,6 +22,7 @@
 
 #include <openssl/rand.h>
 
+#include "aurora_physical_cursor.h"
 #include "aurora_service_wgc_ipc.h"
 #include "aurora_service_wgc_worker.h"
 #include "display.h"
@@ -398,14 +399,16 @@ namespace {
      * @brief Retain callback state for this session.
      * @param shared Mapped state, kept alive until callbacks have stopped.
      * @param frame_event Event to signal after frame publication or failure.
+     * @param cursor_event Event to wake the desktop thread on visibility changes or capture failure.
      * @param session Session whose cursor setting reflects the host's preference.
      * @param context Worker device's immediate context.
      * @param desc Description of the shared capture textures.
      * @param cursor_visible Initial WGC cursor setting.
      */
-    frame_producer(SharedState &shared, HANDLE frame_event, winrt::GraphicsCaptureSession session, winrt::com_ptr<ID3D11DeviceContext> context, const D3D11_TEXTURE2D_DESC &desc, bool cursor_visible):
+    frame_producer(SharedState &shared, HANDLE frame_event, HANDLE cursor_event, winrt::GraphicsCaptureSession session, winrt::com_ptr<ID3D11DeviceContext> context, const D3D11_TEXTURE2D_DESC &desc, bool cursor_visible):
         shared {shared},
         frame_event {frame_event},
+        cursor_event {cursor_event},
         session {std::move(session)},
         context {std::move(context)},
         desc {desc},
@@ -446,6 +449,10 @@ namespace {
       const std::lock_guard lock {mutex};
       if (stopping) {
         return;
+      }
+      const bool hide = ipc::physical_cursor_hide_requested(shared);
+      if (std::exchange(hide_physical_cursor, hide) != hide) {
+        SetEvent(cursor_event);
       }
       try {
         const auto frame = sender.TryGetNextFrame();
@@ -515,15 +522,18 @@ namespace {
       stopping = true;
       shared.worker_failed.store(status, std::memory_order_release);
       SetEvent(frame_event);
+      SetEvent(cursor_event);
     }
 
     SharedState &shared;  ///< Borrowed mapping, used only while callbacks are enabled.
     HANDLE frame_event;  ///< Borrowed notification handle, used only while callbacks are enabled.
+    HANDLE cursor_event;  ///< Wakes the desktop thread to apply physical cursor changes or exit on capture failure.
     winrt::GraphicsCaptureSession session;  ///< Session used to update the cursor setting.
     winrt::com_ptr<ID3D11DeviceContext> context;  ///< Immediate context used for worker writes.
     D3D11_TEXTURE2D_DESC desc;  ///< Dimensions, format, and flags of both slots.
     const bool excludes_cursor;  ///< Whether cursor composition must remain disabled.
     bool cursor_visible;  ///< Last cursor setting applied to the session.
+    bool hide_physical_cursor = false;  ///< Last physical cursor request observed by a frame callback.
     std::mutex mutex;  ///< Serializes frame callbacks and shutdown.
     bool stopping = false;  ///< Prevents use of IPC after failure or shutdown.
     std::array<published_texture, ipc::kSlotCount> slots;  ///< Worker-owned textures in ring order.
@@ -596,6 +606,7 @@ namespace {
       winrt::throw_hresult(E_INVALIDARG);
     }
     const auto format = static_cast<DXGI_FORMAT>(shared.requested_format);
+    const auto cursor_event = checked_handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     std::shared_ptr<frame_producer> producer;
     const auto pool = winrt::Direct3D11CaptureFramePool::CreateFreeThreaded(
       uwp_device,
@@ -615,7 +626,7 @@ namespace {
     configure_capture(session, exclude_cursor, cursor_visible);
 
     const auto desc = capture_texture_desc(size.Width, size.Height, format, D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX);
-    producer = std::make_shared<frame_producer>(shared, frame_event, session, std::move(context), desc, cursor_visible);
+    producer = std::make_shared<frame_producer>(shared, frame_event, cursor_event.get(), session, std::move(context), desc, cursor_visible);
     producer->create_textures(device.get(), channel, attributes);
     const auto subscription = pool.FrameArrived(winrt::auto_revoke, [producer](const auto &sender, const auto &) {
       producer->publish(sender);
@@ -628,8 +639,16 @@ namespace {
     shared.init_hresult.store(S_OK, std::memory_order_release);
     winrt::check_bool(SetEvent(ready_event));
 
-    const HANDLE handles[] = {stop_event, host_process.get()};
-    const auto status = WaitForMultipleObjects(std::size(handles), handles, FALSE, INFINITE);
+    platf::dxgi::physical_cursor_hider cursor;
+    const HANDLE handles[] = {stop_event, host_process.get(), cursor_event.get()};
+    DWORD status;
+    do {
+      if (shared.worker_failed.load(std::memory_order_acquire)) {
+        return 1;
+      }
+      cursor.set_hidden(ipc::physical_cursor_hide_requested(shared));
+      status = WaitForMultipleObjects(std::size(handles), handles, FALSE, exclude_cursor ? 50 : INFINITE);
+    } while (status == WAIT_TIMEOUT || status == WAIT_OBJECT_0 + 2);
     return status == WAIT_OBJECT_0 || status == WAIT_OBJECT_0 + 1 ? 0 : 1;
   }
 }  // namespace
@@ -955,6 +974,12 @@ namespace platf::dxgi {
   void service_wgc_proxy::set_cursor_visible(bool visible) {
     if (worker && !worker->shared->exclude_cursor) {
       worker->shared->cursor_visible.store(visible ? 1u : 0u, std::memory_order_relaxed);
+    }
+  }
+
+  void service_wgc_proxy::set_hide_physical_cursor(bool hide) {
+    if (worker && worker->shared->exclude_cursor) {
+      worker->shared->hide_physical_cursor.store(hide ? 1u : 0u, std::memory_order_relaxed);
     }
   }
 

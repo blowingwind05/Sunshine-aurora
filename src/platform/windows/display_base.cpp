@@ -1089,7 +1089,7 @@ namespace platf {
   std::shared_ptr<display_t> display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config) {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     const bool service = aurora::host_service::active();
-    if (service && !config.aurora_client_cursor) {
+    if (service) {
       if (auto capture = dxgi::open_service_wgc(hwdevice_type, display_name, config)) return capture;
       // Locked/denied desktops cannot carry an ordinary-desktop curtain proof.
       // An ordinary DDA fallback also waits for any service curtain to close.

@@ -189,6 +189,8 @@ if(WIN32 AND AURORA_SUNSHINE_HOST)
 endif()
 
 if(APPLE AND AURORA_SUNSHINE_HOST)
+    # Source properties from the engine directory do not apply to test sources.
+    set_source_files_properties("${aurora_cursor_shape_source}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     add_executable(test_aurora_mac_startup_permissions scripts/aurora_mac_startup_permissions_test.cpp)
     target_compile_options(test_aurora_mac_startup_permissions PRIVATE ${SUNSHINE_COMPILE_OPTIONS})
     target_compile_definitions(test_aurora_mac_startup_permissions PRIVATE AURORA_SUNSHINE_HOST=1)

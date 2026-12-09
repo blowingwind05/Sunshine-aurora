@@ -50,6 +50,12 @@ namespace platf::dxgi {
      */
     void set_cursor_visible(bool visible);
 
+    /**
+     * @brief Set physical cursor visibility in the worker's desktop when video excludes the cursor.
+     * @param hide Whether the privacy curtain wants the cursor hidden.
+     */
+    void set_hide_physical_cursor(bool hide);
+
     /** @brief Request shutdown, bound the wait for process exit, and release all resources. */
     void stop();
 

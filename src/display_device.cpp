@@ -36,6 +36,7 @@
   #if defined(AURORA_SUNSHINE_HOST)
     #include "AuroraHostPrivacyOverlay.h"
     #include "aurora_privacy_appearance.h"
+    #include "platform/windows/aurora_physical_cursor.h"
     #include "platform/windows/display_wgc.h"
     #include <atomic>
     #include <display_device/windows/win_api_utils.h>
@@ -1243,6 +1244,12 @@ namespace display_device {
         if (!signaled) started.set_value(false);
       });
       const bool service = aurora::host_service::active();
+      platf::dxgi::physical_cursor_hider cursor;
+      const auto restore_cursor = util::fail_guard([&] {
+        if (service) {
+          platf::dxgi::set_service_wgc_hide_physical_cursor(false);
+        }
+      });
       std::optional<platf::dxgi::wgc_privacy_probe> probe;
       bool proof_completed = false;
       const auto release_proof = util::fail_guard([&] {
@@ -1376,6 +1383,11 @@ namespace display_device {
         }
 
         curtain.visible = true;
+        if (service) {
+          platf::dxgi::set_service_wgc_hide_physical_cursor(true);
+        } else {
+          cursor.set_hidden(platf::dxgi::wgc_excludes_cursor());
+        }
         started.set_value(true);
         signaled = true;
         while (!stop.stop_requested()) {
@@ -1387,6 +1399,9 @@ namespace display_device {
           if (service && (!platf::dxgi::service_wgc_privacy_verified() || !curtain_on_input_desktop() || !windows_valid())) {
             BOOST_LOG(info) << "Aurora service privacy curtain lost its ordinary capture; releasing it";
             return;
+          }
+          if (!service) {
+            cursor.set_hidden(platf::dxgi::wgc_excludes_cursor());
           }
           const auto requested_revision = curtain.artwork_revision.load();
           if (requested_revision != artwork_revision) {

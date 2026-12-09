@@ -223,6 +223,8 @@ if(AURORA_SUNSHINE_HOST AND (WIN32 OR APPLE))
     endif()
     find_package(ZLIB REQUIRED)
     list(APPEND SUNSHINE_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/aurora_cursor_shape.h"
+            "${CMAKE_SOURCE_DIR}/src/aurora_cursor_shape.cpp"
             "${CMAKE_SOURCE_DIR}/src/aurora_privacy_appearance.h"
             "${CMAKE_SOURCE_DIR}/src/aurora_privacy_appearance.cpp")
     list(APPEND SUNSHINE_EXTERNAL_LIBRARIES ZLIB::ZLIB)

@@ -36,7 +36,10 @@
 #include "aurora_host_service.h"
 #include "config.h"
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+  #include <boost/asio/thread_pool.hpp>
+
   #include "aurora_capture_geometry.h"
+  #include "aurora_cursor_shape.h"
   #include "aurora_privacy_appearance.h"
 #endif
 #include "display_device.h"
@@ -2507,6 +2510,96 @@ namespace nvhttp {
     });
     aurora_display_response(response, result);
   }
+
+  /** @brief Turn an RTSP cursor access rejection into an HTTP response. */
+  void aurora_cursor_access_error(const resp_https_t &response, rtsp_stream::cursor_shape_access access) {
+    using SimpleWeb::StatusCode;
+    const bool forbidden = access == rtsp_stream::cursor_shape_access::forbidden;
+    aurora_text_response(response, forbidden ? StatusCode::client_error_forbidden : StatusCode::server_error_service_unavailable,
+                         forbidden ? "denied" : "unavailable");
+  }
+
+  /**
+   * @brief Serve a cursor long poll for the paired owner of the current running stream.
+   * @param server HTTPS server providing the request's TLS peer identity.
+   * @param response Response retained until the poll completes.
+   * @param request Incoming cursor request.
+   * @param polls Worker that keeps the wait off the HTTPS listener.
+   * @param busy Limits the queue to one poll for the sole active stream.
+   * @param quitting Checks whether the HTTPS server is shutting down.
+   */
+  void aurora_cursor_shape(https_server_t &server, resp_https_t response, const req_https_t &request,
+                           boost::asio::thread_pool &polls, std::atomic<bool> &busy, std::function<bool()> quitting) {
+    using SimpleWeb::StatusCode;
+    using rtsp_stream::cursor_shape_access;
+    const auto identity = aurora_verified_peer(server, *request);
+    if (!identity) {
+      aurora_cursor_access_error(response, cursor_shape_access::forbidden);
+      return;
+    }
+    auto query = aurora::cursor_shape::parse_query(request->query_string);
+    if (!query) {
+      aurora_text_response(response, StatusCode::client_error_bad_request, "invalid-request");
+      return;
+    }
+    auto [access, owner] = rtsp_stream::aurora_cursor_shape_authorized(identity->first);
+    if (access != cursor_shape_access::allowed) {
+      aurora_cursor_access_error(response, access);
+      return;
+    }
+    auto certificate = server.peer_certificate(*request);
+    if (!certificate) {
+      aurora_cursor_access_error(response, cursor_shape_access::forbidden);
+      return;
+    }
+    if (quitting() || busy.exchange(true)) {
+      aurora_cursor_access_error(response, cursor_shape_access::unavailable);
+      return;
+    }
+    auto release_on_failure = util::fail_guard([&] { busy = false; });
+    boost::asio::post(polls, [response, query = std::move(*query), cert = identity->first,
+                             certificate = std::move(certificate), owner = std::move(owner), &busy, quitting = std::move(quitting)]() mutable {
+      const auto completed = util::fail_guard([&] {
+        response.reset();
+        busy = false;
+      });
+      auto access = cursor_shape_access::unavailable;
+      const auto authorized = [&] {
+        if (quitting()) {
+          access = cursor_shape_access::unavailable;
+          return false;
+        }
+        {
+          const std::lock_guard lock {client_auth_mutex()};
+          if (verify_client_certificate(certificate.get())) {
+            access = cursor_shape_access::forbidden;
+            return false;
+          }
+        }
+        auto [status, current_owner] = rtsp_stream::aurora_cursor_shape_authorized(cert);
+        access = status == cursor_shape_access::allowed && current_owner != owner ? cursor_shape_access::unavailable : status;
+        return access == cursor_shape_access::allowed;
+      };
+      try {
+        const auto shape = aurora::cursor_shape::wait_for_update(query.since, std::chrono::milliseconds {query.wait_ms}, authorized);
+        const auto body = shape.seq ? aurora::cursor_shape::serialize_json(shape, query.since, query.cached_ids) : std::string {};
+        if (!authorized()) {
+          aurora_cursor_access_error(response, access);
+        } else if (body.empty()) {
+          aurora_text_response(response, StatusCode::server_error_service_unavailable, "unavailable");
+        } else {
+          response->write(StatusCode::success_ok, body, {
+            {"Content-Type", "application/json"}, {"Cache-Control", "no-store"}, {"Connection", "close"}
+          });
+          response->close_connection_after_response = true;
+        }
+      } catch (const std::exception &error) {
+        BOOST_LOG(warning) << "Aurora cursor shape poll failed: " << error.what();
+        aurora_cursor_access_error(response, cursor_shape_access::unavailable);
+      }
+    });
+    release_on_failure.disable();
+  }
 #endif
 
   void start() {
@@ -2533,6 +2626,10 @@ namespace nvhttp {
 
     https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    std::atomic<bool> cursor_poll_busy {false};
+    boost::asio::thread_pool cursor_polls {1};
+#endif
 
     // Verify certificates after establishing connection
     https_server.verify = [](SSL *ssl) {
@@ -2644,6 +2741,10 @@ namespace nvhttp {
     };
     https_server.resource["^/aurora-session-displays$"]["POST"] = display_request;
     https_server.resource["^/aurora-session-displays-v2$"]["POST"] = display_request;
+    https_server.resource["^/aurora-cursor-shape$"]["GET"] = [&](resp_https_t response, req_https_t request) {
+      aurora_cursor_shape(https_server, std::move(response), request, cursor_polls, cursor_poll_busy,
+                          [&] { return shutdown_event->peek(); });
+    };
 #endif
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(AURORA_MACOS_PRIVACY_PREVIEW))
     https_server.resource["^/aurora-session-privacy$"]["POST"] = [&https_server](resp_https_t resp, req_https_t req) {
@@ -2751,6 +2852,9 @@ namespace nvhttp {
 
     ssl.join();
     tcp.join();
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+    cursor_polls.join();
+#endif
   }
 
   bool erase_all_clients() {

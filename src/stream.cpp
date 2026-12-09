@@ -31,6 +31,9 @@ extern "C" {
 #endif
 #include "config.h"
 #include "aurora_host_service.h"
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+  #include "aurora_cursor_shape.h"
+#endif
 #include "display_device.h"
 #include "globals.h"
 #include "input.h"
@@ -2872,6 +2875,9 @@ namespace stream {
 
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+        aurora::cursor_shape::set_session_active(false);
+#endif
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -2979,10 +2985,16 @@ namespace stream {
       session.audioThread = std::jthread {audioThread, &session};
       session.videoThread = std::jthread {videoThread, &session};
 
+      const bool first_session = ++running_sessions == 1;
+#if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
+      if (first_session) {
+        aurora::cursor_shape::set_session_active(true);
+      }
+#endif
       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
 
       // If this is the first session, invoke the platform callbacks
-      if (++running_sessions == 1) {
+      if (first_session) {
         platf::streaming_will_start();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
         system_tray::update_tray_playing(proc::proc.get_last_run_app_name());

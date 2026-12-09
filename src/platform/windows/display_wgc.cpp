@@ -105,6 +105,9 @@ namespace platf::dxgi {
     struct {
       std::mutex mutex;
       std::condition_variable changed;
+      wgc_capture_t *cursorless_service_capture = nullptr;  ///< Live service capture with verified exclusion.
+      const wgc_capture_t *cursorless_desktop_capture = nullptr;  ///< Live in-process capture with verified exclusion.
+      bool hide_physical_cursor = false;  ///< Preference retained across service capture reinitialization.
       const void *owner = nullptr;
       std::uint64_t generation = 0;
       RECT output {};
@@ -247,7 +250,7 @@ namespace platf::dxgi {
         const auto status = Capture::capture(push, pull, cursor);
         if (status == capture_e::error && allowed()) {
           aurora::host_service::desktop_access.defer_wgc(admitted, true);
-          BOOST_LOG(warning) << "Aurora service WGC lost capture; using desktop duplication";
+          BOOST_LOG(warning) << "Aurora service WGC lost capture";
         }
         return status;
       }
@@ -269,7 +272,7 @@ namespace platf::dxgi {
           image->service_generation = admitted;
         } else if (!got_frame && status == capture_e::timeout && clock::now() - started >= 1200ms) {
           aurora::host_service::desktop_access.defer_wgc(admitted, true);
-          BOOST_LOG(warning) << "Aurora service WGC timed out waiting 1200 ms for its first frame; using desktop duplication";
+          BOOST_LOG(warning) << "Aurora service WGC timed out waiting 1200 ms for its first frame";
           return capture_e::reinit;
         }
         return status;
@@ -304,6 +307,62 @@ namespace platf::dxgi {
     const std::lock_guard lock {service_wgc.mutex};
     return service_wgc.owner && service_wgc.stage == probe_state::verified &&
            aurora::host_service::same_desktop(service_wgc.generation, generation);
+  }
+
+  void set_service_wgc_hide_physical_cursor(bool hide) {
+    const std::lock_guard lock {service_wgc.mutex};
+    service_wgc.hide_physical_cursor = hide;
+    if (service_wgc.cursorless_service_capture) {
+      service_wgc.cursorless_service_capture->set_hide_physical_cursor(hide);
+    }
+  }
+
+  bool wgc_excludes_cursor() {
+    const std::lock_guard lock {service_wgc.mutex};
+    return service_wgc.cursorless_desktop_capture != nullptr;
+  }
+
+  void wgc_capture_t::set_hide_physical_cursor(bool hide) {
+    if (service_proxy && excludes_cursor) {
+      service_proxy->set_hide_physical_cursor(hide);
+    }
+  }
+
+  capture_e wgc_capture_t::track_cursor_mode(const std::function<capture_e()> &capture) {
+    if (!excludes_cursor) {
+      return capture();
+    }
+    {
+      const std::lock_guard lock {service_wgc.mutex};
+      if (service_proxy) {
+        if (service_wgc.cursorless_service_capture) {
+          service_wgc.cursorless_service_capture->set_hide_physical_cursor(false);
+        }
+        service_wgc.cursorless_service_capture = this;
+        set_hide_physical_cursor(service_wgc.hide_physical_cursor);
+      } else {
+        service_wgc.cursorless_desktop_capture = this;
+      }
+    }
+    const auto detach = util::fail_guard([&] {
+      const std::lock_guard lock {service_wgc.mutex};
+      if (service_wgc.cursorless_service_capture == this) {
+        set_hide_physical_cursor(false);
+        service_wgc.cursorless_service_capture = nullptr;
+      }
+      if (service_wgc.cursorless_desktop_capture == this) {
+        service_wgc.cursorless_desktop_capture = nullptr;
+      }
+    });
+    return capture();
+  }
+
+  capture_e display_wgc_ram_t::capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *cursor) {
+    return dup.track_cursor_mode([&] { return display_ram_t::capture(push, pull, cursor); });
+  }
+
+  capture_e display_wgc_vram_t::capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *cursor) {
+    return dup.track_cursor_mode([&] { return display_vram_t::capture(push, pull, cursor); });
   }
 
   std::optional<wgc_privacy_probe> begin_wgc_privacy_probe() {
@@ -358,7 +417,7 @@ namespace platf::dxgi {
   }
 
   std::shared_ptr<display_t> open_service_wgc(mem_type_e type, const std::string &name, const ::video::config_t &config) {
-    if (config.aurora_client_cursor || !display_device::aurora_service_wgc_available()) return {};
+    if (!display_device::aurora_service_wgc_available()) return {};
     if (config.dynamicRange) {
       BOOST_LOG(info) << "Aurora service uses desktop duplication for an HDR capture request";
       return {};
@@ -732,6 +791,9 @@ namespace platf::dxgi {
 #ifdef AURORA_SUNSHINE_HOST
 namespace platf {
   bool aurora_can_exclude_client_cursor(const std::string &display_name) {
+    if (aurora::host_service::active()) {
+      return display_device::aurora_service_wgc_available();
+    }
     if (!display_device::aurora_wgc_capture_selected()) {
       return false;
     }

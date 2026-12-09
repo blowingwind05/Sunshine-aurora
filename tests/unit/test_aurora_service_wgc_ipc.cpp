@@ -92,7 +92,7 @@ namespace {
   TEST(AuroraServiceWgcIpc, SharesLockFreeDoubleBufferedFrameState) {
     ipc::SharedState state {};
     EXPECT_LE(sizeof(state), 4096u);
-    EXPECT_EQ(ipc::kProtocolVersion, 1u);
+    EXPECT_EQ(ipc::kProtocolVersion, 2u);
     ASSERT_EQ(std::size(state.slots), 2u);
     EXPECT_TRUE(state.latest_slot.is_lock_free());
     EXPECT_TRUE(state.latest_seq.is_lock_free());
@@ -120,5 +120,21 @@ namespace {
     }
     EXPECT_EQ(state.slots[0].seq.load(), 3u);
     EXPECT_EQ(state.slots[1].seq.load(), 2u);
+  }
+
+  /** @brief Keep curtain visibility independent of WGC composition and gate it on cursor exclusion. */
+  TEST(AuroraServiceWgcIpc, HidesPhysicalCursorOnlyForCursorlessCapture) {
+    ipc::SharedState state {};
+    EXPECT_TRUE(state.hide_physical_cursor.is_lock_free());
+    EXPECT_EQ(state.hide_physical_cursor.load(), 0u);
+    EXPECT_FALSE(ipc::physical_cursor_hide_requested(state));
+    state.hide_physical_cursor.store(1);
+    EXPECT_FALSE(ipc::physical_cursor_hide_requested(state));
+    state.exclude_cursor = 1;
+    EXPECT_TRUE(ipc::physical_cursor_hide_requested(state));
+    state.cursor_visible.store(1);
+    EXPECT_TRUE(ipc::physical_cursor_hide_requested(state));
+    state.hide_physical_cursor.store(0);
+    EXPECT_FALSE(ipc::physical_cursor_hide_requested(state));
   }
 }  // namespace
