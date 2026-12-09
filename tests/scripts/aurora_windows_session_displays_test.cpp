@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -67,6 +68,9 @@ namespace {
     std::vector<DISPLAYCONFIG_PATH_INFO> standby;
     std::function<void(const PathAndModeData &)> during_validation;
     std::function<void(PathAndModeData &)> after_apply;
+    std::map<UINT32, std::optional<HdrState>> hdr;
+    std::map<UINT32, HdrState> hdr_after_apply;
+    std::vector<UINT32> hdr_writes;
     bool reject_validate = false;
     bool reject_apply = false;
     bool swap_target_id = false;
@@ -105,6 +109,10 @@ namespace {
       ++writes;
       if (reject_apply) return ERROR_BAD_CONFIGURATION;
       active = {std::move(paths), std::move(modes)};
+      for (const auto &path : active.m_paths) {
+        const auto reset = hdr_after_apply.find(path.targetInfo.id);
+        if (reset != hdr_after_apply.end()) hdr[reset->first] = reset->second;
+      }
       if (auto hook = std::exchange(after_apply, {})) hook(active);
       return ERROR_SUCCESS;
     }
@@ -128,8 +136,15 @@ namespace {
     bool keepDisplayAwake() override { return false; }
     bool restorePowerRequest() override { return false; }
     std::vector<std::byte> getEdid(const DISPLAYCONFIG_PATH_INFO &) const override { return {}; }
-    std::optional<HdrState> getHdrState(const DISPLAYCONFIG_PATH_INFO &) const override { return {}; }
-    bool setHdrState(const DISPLAYCONFIG_PATH_INFO &, HdrState) override { return false; }
+    std::optional<HdrState> getHdrState(const DISPLAYCONFIG_PATH_INFO &entry) const override {
+      const auto found = hdr.find(entry.targetInfo.id);
+      return found == hdr.end() ? std::nullopt : found->second;
+    }
+    bool setHdrState(const DISPLAYCONFIG_PATH_INFO &entry, HdrState state) override {
+      hdr_writes.push_back(entry.targetInfo.id);
+      hdr[entry.targetInfo.id] = state;
+      return true;
+    }
     std::optional<Rational> getDisplayScale(std::string_view, const DISPLAYCONFIG_SOURCE_MODE &) const override { return {}; }
   };
 
@@ -225,6 +240,35 @@ namespace {
     CHECK(f.api->writes == 0 && f.api->validates == 0);
   }
 
+  /** @brief Simulate independent HDR resets on physical monitors during add, remove and rollback. */
+  void preserve_hdr() {
+    for (const bool rollback : {false, true}) {
+      fixture f;
+      append_active(f.api->active, 10, 10, -3200, 0, 1600);
+      f.api->hdr = {{1, HdrState::Enabled}, {2, HdrState::Disabled}, {10, HdrState::Enabled}, {existing_virtual, std::nullopt},
+        {virtual_target, HdrState::Enabled}};
+      f.api->hdr_after_apply = {{1, HdrState::Disabled}, {2, HdrState::Enabled}, {virtual_target, HdrState::Disabled}};
+      if (rollback) f.api->after_apply = [](auto &data) { data.m_modes.back().sourceMode.width = 1280; };
+      const auto lease = f.create();
+      CHECK(f.api->hdr[1] == HdrState::Enabled && f.api->hdr[2] == HdrState::Disabled);
+      CHECK((f.api->hdr_writes == std::vector<UINT32> {1, 2}));
+      if (rollback) {
+        CHECK(!lease && f.result == status::mode_unavailable && f.api->writes == 2);
+      } else {
+        CHECK(lease);
+        f.api->hdr_writes.clear();
+        // A user can change HDR during streaming. Close uses a fresh snapshot.
+        f.api->hdr[10] = HdrState::Disabled;
+        f.api->hdr_after_apply[10] = HdrState::Enabled;
+        CHECK(lease->close());
+        CHECK(f.api->hdr[1] == HdrState::Enabled && f.api->hdr[2] == HdrState::Disabled);
+        CHECK(f.api->hdr[10] == HdrState::Disabled);
+        CHECK((f.api->hdr_writes == std::vector<UINT32> {1, 2, 10}));
+      }
+      CHECK(!f.api->hdr[existing_virtual]);
+    }
+  }
+
   void failure_paths() {
     {
       fixture f;
@@ -312,9 +356,10 @@ int main() {
   try {
     extension_and_reuse();
     exact_capture_after_topology_transition();
+    preserve_hdr();
     failure_paths();
     controller_readd();
-    std::puts("PASS: temporary extension, stable capture mapping, new lease IDs and precise rollback");
+    std::puts("PASS: temporary extension, stable capture mapping, lease IDs, HDR preservation and rollback");
   } catch (const std::exception &error) {
     std::fprintf(stderr, "Windows display fixture failed: %s\n", error.what());
     return 1;
