@@ -47,7 +47,7 @@ namespace aurora::session_display {
     bool legal_video_mode(display_mode mode) {
       return mode.width >= 320 && mode.width <= 7680 && mode.height >= 200 && mode.height <= 4320 &&
              !(mode.width % 2) && !(mode.height % 2) &&
-             (mode.fps == 30 || mode.fps == 60 || mode.fps == 120 || mode.fps == 144);
+             mode.fps >= 30 && mode.fps <= 240;
     }
   }
 
@@ -287,7 +287,11 @@ namespace aurora::session_display {
   }
 
   bool controller::exclusive() const {
-    return !owned.empty() || capture.owns_override();
+    return owns_virtual_displays() || capture.owns_override() || capture.media_settings(false).second != 0;
+  }
+
+  bool controller::owns_virtual_displays() const {
+    return !owned.empty();
   }
 
   bool controller::lost_target() const {

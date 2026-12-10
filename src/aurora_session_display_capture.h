@@ -244,7 +244,7 @@ namespace aurora::session_display {
                (!state.first_frame ? real_idr :
                 first_frame_epoch == desktop_epoch || (state.pending->mode.width && real_idr));
       }
-      return active_generation == 0 || (generation == active_generation && id == state.active);
+      return generation == active_generation && (!generation || id == state.active);
     }
 
     /** @brief Publish the first frame and record exact frame membership only after all frame datagrams were sent. */
@@ -316,6 +316,21 @@ namespace aurora::session_display {
     bool owns_override() const {
       const std::lock_guard lock {mutex};
       return exclusive;
+    }
+
+    /**
+     * @brief Release the exact route and queued switches while keeping the client-confirmed video mode.
+     * @note The next switch still receives a generation newer than any canceled request.
+     */
+    void clear_capture_override() {
+      const std::lock_guard lock {mutex};
+      state = {.enabled = state.enabled, .video_mode = state.video_mode};
+      source = 0;
+      ordinary_source = false;
+      active_generation = 0;
+      taken = switching = target_observed = exclusive = false;
+      first_frame_epoch = 0;
+      next_frame = 0;
     }
 
     /** @brief Detect a switch without confirmation before it can remain pending indefinitely. */

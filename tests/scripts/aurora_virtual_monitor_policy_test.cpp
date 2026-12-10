@@ -90,6 +90,9 @@ int main() {
 
   const auto &virtual_display = after.displays[2];
   require(ready(virtual_display, *origin, 1920, 1080, 60, 1920, 1080, 59.94), "verified mode and origin");
+  require(ready(virtual_display, *origin, 1920, 1080, 120, 1920, 1080, 119.88) &&
+    ready(virtual_display, *origin, 1920, 1080, 144, 1920, 1080, 143.856), "match fractional refresh to its nominal mode");
+  require(!ready(virtual_display, *origin, 1920, 1080, 120, 1920, 1080, 119), "reject a different nominal mode");
   require(!ready(virtual_display, *origin, 1920, 1080, 60, 1280, 720, 60) && !ready(virtual_display, *origin, 1920, 1080, 60, 1920, 1080, 0) && !ready(virtual_display, {1470, 0}, 1920, 1080, 60, 1920, 1080, 60), "reject mismatched mode and origin");
 
   const pixel_mode_t configured {1920, 1080, 60};

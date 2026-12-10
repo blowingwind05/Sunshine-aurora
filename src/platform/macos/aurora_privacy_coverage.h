@@ -14,35 +14,21 @@ namespace aurora_privacy::coverage {
   using clock = std::chrono::steady_clock;  ///< Clock for startup verification deadlines.
   inline constexpr auto confirmation_timeout = std::chrono::milliseconds {400};  ///< Maximum time to verify an initial snapshot.
 
-  /** @brief Require an explicit release before switching a filtered capture to ordinary capture. */
+  /** @brief Stop accepting filtered frames when coverage ends or the curtain is released. */
   class capture_lifetime {
   public:
     /** @brief Whether protected frames may still be delivered. */
     bool valid() const {
-      return state == phase::active;
+      return active.load();
     }
 
-    /** @brief Invalidate the capture lifetime unless the owner already requested release. */
+    /** @brief Stop filtered capture and report whether it was still active. */
     bool invalidate() {
-      auto active = phase::active;
-      return state.compare_exchange_strong(active, phase::lost);
-    }
-
-    /** @brief Claim a deliberate release only from the active state. */
-    bool request_release() {
-      auto active = phase::active;
-      return state.compare_exchange_strong(active, phase::ending);
-    }
-
-    /** @brief Whether an authorized release can wait for window removal. */
-    bool release_requested() const {
-      return state == phase::ending;
+      return active.exchange(false);
     }
 
   private:
-    /** @brief Mutually exclusive outcomes of ending protection. */
-    enum class phase { active, lost, ending };
-    std::atomic<phase> state {phase::active};
+    std::atomic<bool> active {true};  ///< Whether filtered frames are still accepted.
   };
 
   /** @brief Rectangle in global Quartz screen coordinates. */
@@ -82,17 +68,16 @@ namespace aurora_privacy::coverage {
   }
 
   /**
-   * @brief Identify the small recording indicator observed on macOS 27.
-   * @param window The WindowServer entry in front of the curtain.
+   * @brief Match small native status overlays at the top of the display.
+   * @param window An entry in front of the curtain. The inspection also verifies its WindowServer owner.
    * @param display The display rectangle in Quartz coordinates.
-   * @param curtain_layer The expected curtain layer.
-   * @return Whether the entry has the indicator's exact layer and top-right geometry.
+   * @return Whether the entry fits the status area in logical points.
    */
-  constexpr bool recording_indicator_geometry(const window_t &window, rect_t display, std::int64_t curtain_layer) {
+  constexpr bool top_status_window(const window_t &window, rect_t display) {
+    constexpr double status_extent = 64;
     const auto &bounds = window.bounds;
-    return window.layer == curtain_layer - 1 && window.alpha == 1 &&
-           bounds.width == 28 && bounds.height == 28 &&
-           bounds.x == display.x + display.width - 27 && bounds.y == display.y + 1;
+    return bounds.width <= status_extent && bounds.height <= status_extent &&
+           overlaps(bounds, {display.x, display.y, display.width, status_extent});
   }
 
   /**
@@ -115,13 +100,15 @@ namespace aurora_privacy::coverage {
       }
       if (window.id == curtain_id) {
         const auto &bounds = window.bounds;
-        if (window.owner_pid != owner_pid || window.layer != layer || window.alpha != 1 || bounds.x != display.x || bounds.y != display.y || bounds.width != display.width || bounds.height != display.height) {
+        const bool covers_display = bounds.x <= display.x && bounds.y <= display.y &&
+          bounds.x + bounds.width >= display.x + display.width && bounds.y + bounds.height >= display.y + display.height;
+        if (window.owner_pid != owner_pid || window.layer != layer || window.alpha != 1 || !covers_display) {
           return result::unconfirmed;
         }
         return same_layer_overlap ? result::same_layer_overlap : result::covered;
       }
       if (window.alpha > 0 && overlaps(window.bounds, display)) {
-        if (window.owned_by_window_server && recording_indicator_geometry(window, display, layer)) {
+        if (window.owned_by_window_server && top_status_window(window, display)) {
           continue;
         }
         if (window.layer != layer) {

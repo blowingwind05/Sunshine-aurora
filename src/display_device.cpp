@@ -1064,34 +1064,6 @@ namespace display_device {
 
   namespace {
     constexpr auto curtain_class = L"AuroraPrivacyCurtain";
-    constexpr auto reference_class = L"AuroraPrivacyCaptureReference";
-
-    /** @brief Paint a short-lived, generated pattern below the excluded service curtain. */
-    LRESULT CALLBACK curtain_reference_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-      if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
-      PAINTSTRUCT paint {};
-      const auto dc = BeginPaint(window, &paint);
-      if (!GetWindowLongPtrW(window, GWLP_USERDATA)) {
-        FillRect(dc, &paint.rcPaint, reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        EndPaint(window, &paint);
-        return 0;
-      }
-      using probe_t = platf::dxgi::wgc_privacy_probe;
-      constexpr int half = probe_t::side / 2;
-      for (int i = 0; i < 4; ++i) {
-        const int x = i % 2 * half;
-        const int y = i / 2 * half;
-        const RECT square {x, y, x + half, y + half};
-        const auto brush = CreateSolidBrush(probe_t::colors[i]);
-        if (brush) {
-          FillRect(dc, &square, brush);
-          DeleteObject(brush);
-        }
-      }
-      EndPaint(window, &paint);
-      return 0;
-    }
-
     bool curtain_dwm_ready() {
       BOOL active = FALSE;
       return SUCCEEDED(DwmIsCompositionEnabled(&active)) && active;
@@ -1119,9 +1091,15 @@ namespace display_device {
              _wcsicmp(input_name, L"Default") == 0 && _wcsicmp(thread_name, input_name) == 0;
     }
 
+    /** @brief An active desktop source and its bounds in device pixels. */
     struct curtain_monitor {
       std::wstring source;
       RECT rectangle;
+
+      /** @brief Compare the desktop source and pixel bounds across topology updates. */
+      bool operator==(const curtain_monitor &other) const {
+        return source == other.source && EqualRect(&rectangle, &other.rectangle);
+      }
     };
 
     std::optional<std::vector<curtain_monitor>> curtain_monitors() {
@@ -1162,6 +1140,11 @@ namespace display_device {
       if (message == WM_NCCREATE) {
         const auto create = reinterpret_cast<const CREATESTRUCTW *>(lparam);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+      }
+      if (message == WM_DPICHANGED) {
+        // Coverage follows the monitor's pixel bounds, independent of its DPI.
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
       }
       if (message == WM_PAINT) {
         PAINTSTRUCT paint {};
@@ -1215,14 +1198,26 @@ namespace display_device {
       return DefWindowProcW(window, message, wparam, lparam);
     }
 
-    bool curtain_window_valid(HWND window, const RECT &expected) {
+    /** @brief Read back the capture exclusion applied to a curtain HWND. */
+    bool curtain_window_excluded(HWND window) {
       DWORD affinity = WDA_NONE;
+      return GetWindowDisplayAffinity(window, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE;
+    }
+
+    /** @brief Check that the topmost curtain covers the expected monitor. */
+    bool curtain_window_valid(HWND window, const RECT &expected) {
       RECT actual {};
       return IsWindowVisible(window) &&
              (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
-             GetWindowDisplayAffinity(window, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE &&
              GetWindowRect(window, &actual) && EqualRect(&expected, &actual);
     }
+
+    /** @brief Outcome of preparing excluded windows for a changed desktop topology. */
+    enum class curtain_refresh {
+      shown,
+      retry,
+      release
+    };
 
     struct curtain_state {
       std::mutex mutex;
@@ -1237,6 +1232,7 @@ namespace display_device {
       }
     } curtain;
 
+    /** @brief Show and maintain excluded curtain windows on the ordinary input desktop. */
     void curtain_ui(std::stop_token stop, std::promise<bool> started) {
       bool signaled = false;
       const auto finish = util::fail_guard([&] {
@@ -1250,22 +1246,12 @@ namespace display_device {
           platf::dxgi::set_service_wgc_hide_physical_cursor(false);
         }
       });
-      std::optional<platf::dxgi::wgc_privacy_probe> probe;
-      bool proof_completed = false;
-      const auto release_proof = util::fail_guard([&] {
-        if (!probe) return;
-        if (proof_completed) {
-          platf::dxgi::release_wgc_privacy_probe(*probe);
-        } else {
-          platf::dxgi::finish_wgc_privacy_probe(*probe, false);
-        }
-      });
       try {
         if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) || !curtain_on_input_desktop()) {
           BOOST_LOG(warning) << "Aurora privacy screen requires the interactive desktop and per-monitor DPI support";
           return;
         }
-        const auto monitors = curtain_monitors();
+        auto monitors = curtain_monitors();
         if (!monitors) {
           BOOST_LOG(warning) << "Aurora could not match the active desktop monitors for the privacy screen";
           return;
@@ -1285,101 +1271,58 @@ namespace display_device {
         std::optional<aurora::host::PrivacyScreensaverImage> image;
         aurora::privacy_appearance::load_curtain_image(profile, image);
         std::vector<HWND> windows;
-        windows.reserve(monitors->size());
         const auto close_windows = util::fail_guard([&] {
           for (const auto window : windows) DestroyWindow(window);
         });
 
-        // Prepare capture exclusion on every window before showing any window.
-        for (const auto &monitor : *monitors) {
-          const auto &rect = monitor.rectangle;
-          const auto window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, curtain_class,
-            L"Aurora Privacy Screen", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left,
-            rect.bottom - rect.top, nullptr, nullptr, instance, service ? nullptr : &image);
-          if (!window) {
-            BOOST_LOG(warning) << "Aurora could not create a privacy screen window: " << GetLastError();
-            return;
-          }
-          windows.push_back(window);
-          DWORD affinity = WDA_NONE;
-          if (!SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) ||
-              !GetWindowDisplayAffinity(window, &affinity) || affinity != WDA_EXCLUDEFROMCAPTURE) {
-            BOOST_LOG(warning) << "Aurora could not exclude a privacy screen window from capture";
-            return;
-          }
-        }
+        const auto can_show = [&] {
+          return !stop.stop_requested() && curtain_on_input_desktop();
+        };
+        const auto refresh_windows = [&](const std::vector<curtain_monitor> &layout) {
+          std::vector<HWND> replacement;
+          replacement.reserve(layout.size());
+          const auto close_replacement = util::fail_guard([&] {
+            for (const auto window : replacement) {
+              DestroyWindow(window);
+            }
+          });
 
+          // Prepare capture exclusion on every new window before showing any of them.
+          for (const auto &monitor : layout) {
+            const auto &rect = monitor.rectangle;
+            const auto window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, curtain_class, L"Aurora Privacy Screen", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance, &image);
+            if (!window) {
+              BOOST_LOG(warning) << "Aurora could not create a privacy screen window: " << GetLastError();
+              return curtain_refresh::retry;
+            }
+            replacement.push_back(window);
+            if (!SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE) || !curtain_window_excluded(window)) {
+              BOOST_LOG(warning) << "Aurora could not exclude a privacy screen window from capture";
+              return curtain_refresh::release;
+            }
+          }
+
+          if (!can_show()) {
+            return curtain_refresh::release;
+          }
+          for (const auto window : replacement) {
+            if (!SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+              BOOST_LOG(warning) << "Aurora could not show every privacy screen window";
+              return curtain_refresh::retry;
+            }
+            UpdateWindow(window);
+          }
+          windows.swap(replacement);
+          return curtain_refresh::shown;
+        };
         const auto windows_valid = [&] {
           for (std::size_t i = 0; i < windows.size(); ++i) {
             if (!curtain_window_valid(windows[i], (*monitors)[i].rectangle)) return false;
           }
           return true;
         };
-        HWND reference = nullptr;
-        bool registered_reference = false;
-        const auto close_reference = util::fail_guard([&] {
-          if (reference) DestroyWindow(reference);
-          if (registered_reference) UnregisterClassW(reference_class, instance);
-        });
-        if (service) {
-          probe = platf::dxgi::begin_wgc_privacy_probe();
-          if (!probe) {
-            BOOST_LOG(warning) << "Aurora service curtain requires an active WGC reader with a current frame";
-            return;
-          }
-          window_class.lpfnWndProc = curtain_reference_proc;
-          window_class.lpszClassName = reference_class;
-          registered_reference = RegisterClassW(&window_class) != 0;
-          if (!registered_reference) return;
-          const auto &rect = probe->screen;
-          reference = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, reference_class,
-            L"", WS_POPUP | WS_DISABLED, rect.left, rect.top, rect.right - rect.left,
-            rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
-          if (!reference ||
-              !SetWindowPos(reference, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) return;
-          UpdateWindow(reference);
-        }
-
-        for (const auto window : windows) {
-          if (stop.stop_requested() ||
-              !SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
-            BOOST_LOG(warning) << "Aurora could not show every privacy screen window";
-            return;
-          }
-          UpdateWindow(window);
-        }
-        if (FAILED(DwmFlush()) || !windows_valid() || !curtain_on_input_desktop()) {
-          BOOST_LOG(warning) << "Aurora could not verify privacy screen coverage";
+        if ((service && !platf::dxgi::service_wgc_ready()) || refresh_windows(*monitors) != curtain_refresh::shown) {
           return;
-        }
-
-        if (probe) {
-          const auto reference_covered = [&] {
-            for (auto above = GetWindow(reference, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
-              const auto found = std::ranges::find(windows, above);
-              if (found == windows.end()) continue;
-              const auto &bounds = (*monitors)[found - windows.begin()].rectangle;
-              RECT intersection {};
-              if (IntersectRect(&intersection, &bounds, &probe->screen) && EqualRect(&intersection, &probe->screen)) return true;
-            }
-            return false;
-          };
-          const auto paint_reference = [&] {
-            if (!reference_covered() || !curtain_on_input_desktop()) return false;
-            SetWindowLongPtrW(reference, GWLP_USERDATA, 1);
-            return RedrawWindow(reference, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW) && SUCCEEDED(DwmFlush());
-          };
-          const bool captured = platf::dxgi::verify_wgc_privacy_probe(*probe, std::chrono::milliseconds(900), paint_reference) &&
-                                reference_covered() && windows_valid() && curtain_on_input_desktop();
-          if (DestroyWindow(reference)) reference = nullptr;
-          if (!captured || reference || FAILED(DwmFlush())) return;
-          proof_completed = platf::dxgi::finish_wgc_privacy_probe(*probe, true);
-          if (!proof_completed) return;
-          // Keep all user pixels out of the reference check. Repaint the same excluded HWNDs after proof.
-          for (const auto window : windows) {
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&image));
-            InvalidateRect(window, nullptr, FALSE);
-          }
         }
 
         curtain.visible = true;
@@ -1390,15 +1333,39 @@ namespace display_device {
         }
         started.set_value(true);
         signaled = true;
+        auto check_topology_at = std::chrono::steady_clock::now();
         while (!stop.stop_requested()) {
           MSG message;
           while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) return;
             DispatchMessageW(&message);
           }
-          if (service && (!platf::dxgi::service_wgc_privacy_verified() || !curtain_on_input_desktop() || !windows_valid())) {
-            BOOST_LOG(info) << "Aurora service privacy curtain lost its ordinary capture; releasing it";
+          if (!can_show()) {
+            BOOST_LOG(info) << "Aurora privacy curtain lost its ordinary desktop; releasing it";
             return;
+          }
+          for (const auto window : windows) {
+            if (IsWindowVisible(window) && !curtain_window_excluded(window)) {
+              BOOST_LOG(warning) << "Aurora privacy curtain lost capture exclusion; releasing it";
+              return;
+            }
+          }
+          // An added monitor can leave existing HWND bounds unchanged.
+          const auto now = std::chrono::steady_clock::now();
+          const bool valid = windows_valid();
+          if (!valid || now >= check_topology_at) {
+            check_topology_at = now + std::chrono::milliseconds(500);
+            auto layout = curtain_monitors();
+            // Enumeration and window placement can fail while Windows updates display settings.
+            if (layout && (!valid || *layout != *monitors)) {
+              const auto refreshed = refresh_windows(*layout);
+              if (refreshed == curtain_refresh::release) {
+                return;
+              }
+              if (refreshed == curtain_refresh::shown) {
+                monitors = std::move(layout);
+              }
+            }
           }
           if (!service) {
             cursor.set_hidden(platf::dxgi::wgc_excludes_cursor());
@@ -1449,7 +1416,7 @@ namespace display_device {
   static bool request_capture_display_power(EXECUTION_STATE flags) {
     std::unique_lock settings_lock {DD_DATA.mutex, std::defer_lock};
     std::unique_lock curtain_lock {curtain.mutex, std::defer_lock};
-    // Privacy activation waits for this capture thread to check a frame.
+    // Avoid blocking the capture thread on display settings or curtain startup.
     if (flags & ES_CONTINUOUS) {
       if (std::try_lock(settings_lock, curtain_lock) != -1) return false;
     } else {
@@ -1480,13 +1447,15 @@ namespace display_device {
 
   bool aurora_screensaver_active() {
     std::lock_guard lock {curtain.mutex};
-    return curtain.covered() && (!aurora::host_service::active() || platf::dxgi::service_wgc_privacy_verified());
+    return curtain.covered();
   }
 
   bool aurora_screensaver_refresh_artwork() {
     std::lock_guard lock {curtain.mutex};
     if (!curtain.sessions || curtain.test_overlay || !curtain.visible.load()) return false;
-    if (aurora::host_service::active() && !platf::dxgi::service_wgc_privacy_verified()) return false;
+    if (aurora::host_service::active() && !platf::dxgi::service_wgc_ready()) {
+      return false;
+    }
     ++curtain.artwork_revision;
     return true;
   }
@@ -1503,6 +1472,9 @@ namespace display_device {
             BOOST_LOG(warning) << "Aurora could not start the installed UIAccess privacy test overlay";
             return false;
           }
+          if (curtain.test_overlay->hotkeyUnavailable()) {
+            BOOST_LOG(warning) << "Aurora privacy overlay continued without a registered emergency hotkey";
+          }
         } else {
           std::promise<bool> ready;
           auto startup = ready.get_future();
@@ -1518,7 +1490,7 @@ namespace display_device {
         return false;
       }
     }
-    if (!curtain.covered() || (aurora::host_service::active() && !platf::dxgi::service_wgc_privacy_verified())) {
+    if (!curtain.covered() || (aurora::host_service::active() && !platf::dxgi::service_wgc_ready())) {
       if (curtain.sessions == 0) {
         curtain.worker = {};
         curtain.test_overlay.reset();

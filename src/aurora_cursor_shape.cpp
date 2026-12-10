@@ -222,7 +222,7 @@ namespace aurora::cursor_shape {
         if (!get_dpi || !monitor || FAILED(get_dpi(monitor, 0, &x, &y))) {
           x = GetDpiForSystem();
         }
-        return static_cast<std::uint16_t>(std::clamp(x ? x : 96u, 72u, 384u));
+        return static_cast<std::uint16_t>(std::clamp(x ? x : 96u, 72u, static_cast<unsigned>(max_dpi)));
       }
 
       /** @brief Sample from the desktop bound to the calling thread. */
@@ -405,6 +405,32 @@ namespace aurora::cursor_shape {
     return true;
   }
 
+  shape_t legacy_shape(shape_t shape) {
+    constexpr unsigned legacy_edge = 128;
+    if (!shape.visible) return shape;
+    const auto edge = std::max<unsigned>(shape.width, shape.height);
+    if (edge > legacy_edge) {
+      const auto width = std::max(1u, shape.width * legacy_edge / edge);
+      const auto height = std::max(1u, shape.height * legacy_edge / edge);
+      std::vector<std::uint8_t> pixels(width * height * 4);
+      for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+          const auto source = (y * shape.height / height * shape.width + x * shape.width / width) * 4;
+          std::copy_n(shape.rgba.data() + source, 4, pixels.data() + (y * width + x) * 4);
+        }
+      }
+      shape.hot_x = static_cast<std::uint16_t>(shape.hot_x * width / shape.width);
+      shape.hot_y = static_cast<std::uint16_t>(shape.hot_y * height / shape.height);
+      shape.width = static_cast<std::uint16_t>(width);
+      shape.height = static_cast<std::uint16_t>(height);
+      shape.dpi = static_cast<std::uint16_t>(std::max(72u, shape.dpi * legacy_edge / edge));
+      shape.rgba = std::move(pixels);
+    }
+    shape.dpi = std::min<std::uint16_t>(shape.dpi, 384);
+    shape.shape_id = compute_shape_id(shape.width, shape.height, shape.hot_x, shape.hot_y, shape.dpi, shape.rgba);
+    return shape;
+  }
+
   std::string encode_rgba_zlib_base64(std::span<const std::uint8_t> rgba) {
     if (rgba.size() > std::size_t {max_dimension} * max_dimension * 4) {
       return {};
@@ -446,7 +472,7 @@ namespace aurora::cursor_shape {
       return json + '}';
     }
     if (!valid_dimensions(shape.width, shape.height) || shape.hot_x >= shape.width || shape.hot_y >= shape.height ||
-        shape.dpi < 72 || shape.dpi > 384 || shape.rgba.size() != std::size_t {shape.width} * shape.height * 4) {
+        shape.dpi < 72 || shape.dpi > max_dpi || shape.rgba.size() != std::size_t {shape.width} * shape.height * 4) {
       return {};
     }
     const auto encoded = encode_rgba_zlib_base64(shape.rgba);

@@ -70,7 +70,7 @@ namespace aurora::cursor_shape {
       const auto hotspot = cursor.hotSpot;
       shape.hot_x = static_cast<std::uint16_t>(std::clamp(std::lround(hotspot.x * scale), 0l, static_cast<long>(shape.width - 1)));
       shape.hot_y = static_cast<std::uint16_t>(std::clamp(std::lround(hotspot.y * scale), 0l, static_cast<long>(shape.height - 1)));
-      shape.dpi = static_cast<std::uint16_t>(std::clamp(std::lround(96 * scale), 72l, 384l));
+      shape.dpi = static_cast<std::uint16_t>(std::clamp(std::lround(96 * scale), 72l, static_cast<long>(max_dpi)));
       const auto pixels = cursor_image(image, shape.width, shape.height);
       if (!pixels) {
         return {};

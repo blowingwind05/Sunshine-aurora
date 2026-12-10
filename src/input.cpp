@@ -77,6 +77,14 @@ namespace input {
       phase = phase_e::routed;
     }
 
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    /** @brief Return to ordinary input while retaining the last display generation. */
+    void reset_route() {
+      phase = phase_e::legacy;
+      positioned = false;
+    }
+#endif
+
     /** @brief Permanently suspend this stream until its retained input state is rebound. */
     void close() {
       phase = phase_e::closed;
@@ -366,6 +374,9 @@ namespace input {
     std::mutex input_queue_lock;  ///< Input queue lock.
     bool input_worker_scheduled = false;  ///< Exactly one drainer may be outstanding for this FIFO.
     display_pointer_gate pointer_gate;  ///< Per-stream display barrier and pointer state.
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    std::optional<util::point_t> routed_position;  ///< Last remote position inside the selected output.
+#endif
     display_barrier_validator_t display_validator;  ///< Validator for the current pending generation.
     std::bitset<BUTTON_X2 + 1> legacy_buttons;  ///< Buttons actually pressed on the legacy pointer route by this stream.
     std::uint64_t service_generation = 0;  ///< Desktop generation of the last executed service input.
@@ -793,8 +804,22 @@ namespace input {
       return;
     }
 
+    const auto dx = util::endian::big(packet->deltaX);
+    const auto dy = util::endian::big(packet->deltaY);
     input->mouse_left_button_timeout = DISABLE_LEFT_BUTTON_DELAY;
-    platf::move_mouse(platf_input, util::endian::big(packet->deltaX), util::endian::big(packet->deltaY));
+#if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
+    if (input->pointer_gate.routed()) {
+      input->pointer_gate.did_position(platf::aurora_capture_relative_mouse(dx, dy));
+      return;
+    }
+#endif
+    platf::move_mouse(platf_input, dx, dy);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (input->pointer_gate.routed() && platf::aurora_pointer_on_monitor(input->touch_port.aurora_monitor)) {
+      input->routed_position = platf::get_mouse_loc(platf_input);
+      input->pointer_gate.did_position(input->routed_position.has_value());
+    }
+#endif
   }
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
@@ -810,6 +835,21 @@ namespace input {
 
   bool windows_display_viewport_ready(const std::shared_ptr<input_t> &input, std::uint32_t id, std::uint32_t generation) {
     return windows_viewport_matches(*input, id, generation);
+  }
+
+  /** @brief Restore the remote cursor to the selected screen if local input moved it elsewhere. */
+  bool restore_windows_pointer(input_t &input, bool relative) {
+    const auto &port = input.touch_port;
+    if (platf::aurora_pointer_on_monitor(port.aurora_monitor)) return true;
+    if (!input.routed_position && !relative) return false;
+    const auto desired = input.routed_position.value_or(util::point_t {
+      port.offset_x + port.aurora_monitor_width / 2.0, port.offset_y + port.aurora_monitor_height / 2.0
+    });
+    const auto x = std::clamp(desired.x, double(port.offset_x), double(port.offset_x) + port.aurora_monitor_width - 1);
+    const auto y = std::clamp(desired.y, double(port.offset_y), double(port.offset_y) + port.aurora_monitor_height - 1);
+    platf::abs_mouse(platf_input, {port.offset_x, port.offset_y, port.env_width, port.env_height, port.logical_width, port.logical_height},
+      static_cast<float>(x), static_cast<float>(y));
+    return platf::aurora_pointer_on_monitor(port.aurora_monitor);
   }
 #endif
 
@@ -833,9 +873,10 @@ namespace input {
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     // The old viewport becomes unsafe as soon as Windows adds or removes an extended screen.
     // Capture publishes a new viewport when the DXGI factory is recreated for the new topology.
-    if (input->pointer_gate.routed()
-          ? !windows_viewport_matches(*input, aurora::session_display::windows_capture_target(), input->pointer_gate.current_generation())
-          : !platf::aurora_desktop_size_matches(touch_port.env_width, touch_port.env_height)) {
+    const bool viewport_valid = input->pointer_gate.routed() ?
+      windows_viewport_matches(*input, aurora::session_display::windows_capture_target(), input->pointer_gate.current_generation()) :
+      !touch_port.aurora_display_generation && platf::aurora_desktop_size_matches(touch_port.env_width, touch_port.env_height);
+    if (!viewport_valid) {
       return std::nullopt;
     }
 #endif
@@ -984,6 +1025,9 @@ namespace input {
     if (std::isfinite(tpcoords->first) && std::isfinite(tpcoords->second)) {
       platf::abs_mouse(platf_input, abs_port, tpcoords->first, tpcoords->second);
       if (routed) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        input->routed_position = util::point_t {tpcoords->first, tpcoords->second};
+#endif
         input->pointer_gate.did_position(true);
       }
     }
@@ -1491,6 +1535,16 @@ namespace input {
    * @return The monitor-local touch port, or std::nullopt if dimensions are invalid.
    */
   std::optional<platf::touch_port_t> monitor_touch_port(const input::touch_port_t &touch_port, std::pair<float, float> &coords) {
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    if (touch_port.aurora_display_generation) {
+      const auto width = touch_port.aurora_monitor_width;
+      const auto height = touch_port.aurora_monitor_height;
+      if (width <= 0 || height <= 0) return std::nullopt;
+      coords.first = std::clamp((coords.first - touch_port.offset_x) / width, 0.0f, 1.0f);
+      coords.second = std::clamp((coords.second - touch_port.offset_y) / height, 0.0f, 1.0f);
+      return platf::touch_port_t {touch_port.offset_x, touch_port.offset_y, width, height, width, height};
+    }
+#endif
     const float monitor_logical_w = (touch_port.width * touch_port.scalar_inv) / touch_port.scalar_tpcoords;
     const float monitor_logical_h = (touch_port.height * touch_port.scalar_inv) / touch_port.scalar_tpcoords;
     if (monitor_logical_w <= 0.0f || monitor_logical_h <= 0.0f) {
@@ -2202,12 +2256,13 @@ namespace input {
     }
     if (!input.pointer_gate.routed() || !reliable_mouse) return false;
     if (absolute || release) return true;
-    if (!action || !input.pointer_gate.has_position()) return false;
+    const bool relative = magic == MOUSE_MOVE_REL_MAGIC_GEN5;
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-    return windows_viewport_matches(input, aurora::session_display::windows_capture_target(), input.pointer_gate.current_generation()) &&
-           platf::aurora_pointer_on_monitor(input.touch_port.aurora_monitor);
+    const bool touch_or_pen = magic == SS_TOUCH_MAGIC || magic == SS_PEN_MAGIC;
+    if (!windows_viewport_matches(input, aurora::session_display::windows_capture_target(), input.pointer_gate.current_generation())) return false;
+    return touch_or_pen || ((relative || (action && input.pointer_gate.has_position())) && restore_windows_pointer(input, relative));
 #else
-    return true;
+    return relative || (action && input.pointer_gate.has_position());
 #endif
   }
 
@@ -2430,6 +2485,15 @@ namespace input {
 #endif
     input.accumulated_vscroll_delta = 0;
     input.accumulated_hscroll_delta = 0;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    input.routed_position.reset();
+    if (input.client_context) {
+      const auto &port = input.touch_port;
+      const platf::touch_port_t viewport {port.offset_x, port.offset_y, port.env_width, port.env_height, port.logical_width, port.logical_height};
+      platf::touch_update(input.client_context.get(), viewport, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL});
+      platf::pen_update(input.client_context.get(), viewport, {.eventType = LI_TOUCH_EVENT_CANCEL_ALL, .toolType = LI_TOOL_TYPE_PEN});
+    }
+#endif
     if (discard_viewport) {
       input.touch_port = {};
       input.touch_port_event->try_pop();
@@ -2481,6 +2545,22 @@ namespace input {
       }
     });
   }
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  void enqueue_display_reset(const std::shared_ptr<input_t> &input) {
+    const auto reset_route = [](const auto &input) {
+      if (input->pointer_gate.closed()) {
+        return;
+      }
+      input->display_validator = {};
+      // A replacement capture may have already queued its ordinary viewport.
+      release_display_pointer(*input, false, false);
+      input->touch_port = {};
+      input->pointer_gate.reset_route();
+    };
+    enqueue_input_entry(input, ordered_input_work {reset_route});
+  }
+#endif
 
   /**
    * @brief Release every pressed mouse button tracked by Sunshine.

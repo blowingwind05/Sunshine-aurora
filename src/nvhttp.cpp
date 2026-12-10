@@ -2542,6 +2542,8 @@ namespace nvhttp {
       aurora_text_response(response, StatusCode::client_error_bad_request, "invalid-request");
       return;
     }
+    const auto version = request->header.find("X-Aurora-Cursor-Version");
+    const bool extended = version != request->header.end() && version->second == "2";
     auto [access, owner] = rtsp_stream::aurora_cursor_shape_authorized(identity->first);
     if (access != cursor_shape_access::allowed) {
       aurora_cursor_access_error(response, access);
@@ -2557,7 +2559,7 @@ namespace nvhttp {
       return;
     }
     auto release_on_failure = util::fail_guard([&] { busy = false; });
-    boost::asio::post(polls, [response, query = std::move(*query), cert = identity->first,
+    boost::asio::post(polls, [response, query = std::move(*query), cert = identity->first, extended,
                              certificate = std::move(certificate), owner = std::move(owner), &busy, quitting = std::move(quitting)]() mutable {
       const auto completed = util::fail_guard([&] {
         response.reset();
@@ -2581,7 +2583,8 @@ namespace nvhttp {
         return access == cursor_shape_access::allowed;
       };
       try {
-        const auto shape = aurora::cursor_shape::wait_for_update(query.since, std::chrono::milliseconds {query.wait_ms}, authorized);
+        auto shape = aurora::cursor_shape::wait_for_update(query.since, std::chrono::milliseconds {query.wait_ms}, authorized);
+        if (!extended && shape.seq != query.since) shape = aurora::cursor_shape::legacy_shape(std::move(shape));
         const auto body = shape.seq ? aurora::cursor_shape::serialize_json(shape, query.since, query.cached_ids) : std::string {};
         if (!authorized()) {
           aurora_cursor_access_error(response, access);

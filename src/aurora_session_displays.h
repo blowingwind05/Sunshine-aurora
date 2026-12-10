@@ -106,8 +106,11 @@ namespace aurora::session_display {
     result apply(const command &request, const backend &platform, const std::function<bool()> &authorized,
       bool switching_available, display_mode stream_mode = {}, bool configuring_available = false);
 
-    /** @brief Whether admitting a parallel stream would share a controlled display. */
+    /** @brief Whether a display lease, exact capture route or confirmed media mode requires exclusive admission. */
     bool exclusive() const;
+
+    /** @brief Whether the controller still holds any session-created virtual display leases. */
+    bool owns_virtual_displays() const;
 
     /** @brief Whether a confirmed Aurora-owned capture target disappeared from Quartz. */
     bool lost_target() const;

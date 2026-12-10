@@ -1,6 +1,6 @@
 /**
  * @file tests/scripts/aurora_windows_service_privacy_test.cpp
- * @brief Exercise ordinary-desktop admission and exclusion proof matching without opening a desktop.
+ * @brief Exercise ordinary-desktop admission and capture fallback without opening a desktop.
  */
 #include "src/platform/windows/display_wgc.h"
 
@@ -9,7 +9,6 @@
 
 namespace {
   using desktop_kind = aurora::host_service::desktop_kind;
-  using platf::dxgi::wgc_privacy_probe;
   auto desktop = desktop_kind::Denied;  ///< Desktop currently admitted by the test runtime.
   bool service = true;  ///< Whether the test runtime is a service worker.
 
@@ -41,14 +40,14 @@ namespace {
     require(locked && !same_desktop(unlocked, locked), "DDA retains independent admission for a real lock");
     desktop = desktop_kind::Ordinary;
     const auto restored = service_wgc_generation();
-    require(restored && restored != unlocked && restored != locked, "unlock cannot reuse an earlier proof");
+    require(restored && restored != unlocked && restored != locked, "unlock cannot reuse an earlier WGC generation");
 
     desktop_access.invalidate_capture();
     require(!same_desktop(restored, service_wgc_generation()), "failed capture cannot reuse its queued pixels");
     desktop = desktop_kind::Denied;
     require(!service_wgc_generation() && !desktop_generation(), "unapproved desktop cannot capture");
     desktop = desktop_kind::Ordinary;
-    require(!same_desktop(restored, service_wgc_generation()), "return from a prompt cannot revive the proof");
+    require(!same_desktop(restored, service_wgc_generation()), "return from a prompt cannot revive the old WGC generation");
   }
 
   /** @brief A backend failure belongs to a capture attempt, including its handoff to DDA. */
@@ -78,20 +77,6 @@ namespace {
     desktop = desktop_kind::Ordinary;
     require(service_wgc_generation(), "unlock immediately retries WGC after a live failure");
   }
-
-  /** @brief Only the concealed reference tile counts as evidence of exclusion. */
-  void check_sample() {
-    // The four little-endian BGRA sample values from the GDI reference window.
-    const std::array<std::uint32_t, 4> reference {0xFFF11D89, 0xFF11D341, 0xFF2B4FE3, 0xFFFBBB15};
-    require(wgc_privacy_probe::matches(reference), "complete concealed reference must be visible to WGC");
-    require(!wgc_privacy_probe::matches({}), "black curtain or blank capture does not prove exclusion");
-    auto incomplete = reference;
-    incomplete[2] = 0;
-    require(!wgc_privacy_probe::matches(incomplete), "partial overlap cannot confirm exclusion");
-    auto shifted = reference;
-    std::swap(shifted[0], shifted[1]);
-    require(!wgc_privacy_probe::matches(shifted), "misaligned texture coordinates cannot confirm exclusion");
-  }
 }
 
 /** @brief Stub the runtime mode without starting a host. */
@@ -107,6 +92,5 @@ AuroraHostServiceDesktop auroraHostServiceDesktop() {
 int main() {
   check_admission();
   check_wgc_retry();
-  check_sample();
-  std::puts("Service WGC admission, failure recovery and exclusion proof checks passed.");
+  std::puts("Service WGC admission and failure recovery checks passed.");
 }

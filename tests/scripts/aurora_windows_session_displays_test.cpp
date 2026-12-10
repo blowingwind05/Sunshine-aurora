@@ -190,6 +190,30 @@ namespace {
     CHECK(again && again->id() != leased_id && f.platform.capture_id(R"(\\.\DISPLAY5)") == again->id());
   }
 
+  void accept_driver_layout_adjustments() {
+    fixture f;
+    f.api->after_apply = [](auto &applied) {
+      applied.m_paths.front().targetInfo.refreshRate = {60000, 1001};
+      auto &extended = applied.m_paths.back();
+      auto &source = applied.m_modes[*win_utils::getSourceIndex(extended, applied.m_modes)];
+      source.sourceMode.position.y += 10;
+      extended.sourceInfo.id = source.id = 8;
+    };
+    const auto lease = f.create();
+    CHECK(lease && lease->ready() && f.api->writes == 1);
+    CHECK(f.platform.capture_name(lease->id()) == R"(\\.\DISPLAY8)");
+    auto &live = f.api->active.m_paths.back();
+    auto &current_mode = f.api->active.m_modes[*win_utils::getSourceIndex(live, f.api->active.m_modes)].sourceMode;
+    current_mode.width = 1280;
+    current_mode.height = 720;
+    CHECK(lease->ready() && f.platform.capture_name(lease->id()) == R"(\\.\DISPLAY8)");
+
+    f.api->after_apply = [](auto &applied) {
+      applied.m_paths.front().targetInfo.refreshRate = {60, 1};
+    };
+    CHECK(lease->close() && f.api->writes == 2 && f.api->active.m_paths.size() == 3);
+  }
+
   /** @brief A temporary shared source must not take over a selected physical output's ID. */
   void exact_capture_after_topology_transition() {
     fixture f;
@@ -279,12 +303,10 @@ namespace {
       const auto lease = f.create();
       CHECK(lease);
       // The user can make the leased output primary after creating it.
-      const auto saved = f.api->active;
       f.api->active.m_modes.front().sourceMode.position.x = 3200;
       f.api->active.m_modes.back().sourceMode.position = {0, 0};
-      CHECK(!lease->close() && f.api->writes == 1);
-      f.api->active = saved;
-      CHECK(lease->close());
+      CHECK(lease->ready() && lease->close() && f.api->writes == 2);
+      CHECK(f.api->active.m_paths.size() == 3 && mode_for(*f.api, 1).position.x == 0);
     }
   }
 
@@ -311,6 +333,7 @@ namespace {
 int main() {
   try {
     extension_and_reuse();
+    accept_driver_layout_adjustments();
     exact_capture_after_topology_transition();
     failure_paths();
     controller_readd();

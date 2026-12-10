@@ -96,6 +96,9 @@ namespace platf {
    */
   bool aurora_capture_absolute_mouse(const touch_port_t &port, float x, float y, bool *delivered = nullptr);
 
+  /** @brief Apply relative movement on the selected screen and retain Quartz movement deltas. */
+  bool aurora_capture_relative_mouse(int dx, int dy);
+
   /** @brief Consume a client button at the last valid exact position while a selection exists. */
   bool aurora_capture_button_mouse(int button, bool release);
 

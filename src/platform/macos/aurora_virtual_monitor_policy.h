@@ -108,9 +108,10 @@ namespace display_device::mac_virtual_monitor {
 
   /** @brief Confirm extension geometry and the captureable pixel mode before publishing. */
   inline bool ready(const display_t &display, origin_t origin, int width, int height, int rate, int actual_width, int actual_height, double actual_rate) {
+    // Quartz may report a fractional rate for an integer nominal mode such as 120 Hz.
     return display.active && !display.mirrored && !display.mirror_source && !display.builtin &&
            display.x == origin.x && display.y == origin.y && display.width > 0 && display.height > 0 &&
-           actual_width == width && actual_height == height && std::abs(actual_rate - rate) <= 0.1;
+           actual_width == width && actual_height == height && std::round(actual_rate) == rate;
   }
 
   struct pixel_mode_t {

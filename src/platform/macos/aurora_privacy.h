@@ -15,6 +15,8 @@
 namespace aurora_privacy {
   struct session_t;
   using session_ptr = std::shared_ptr<session_t>;
+  struct capture_t;
+  using capture_ptr = std::shared_ptr<capture_t>;
 
   void run_main_loop(const std::function<bool()> &quitting);
   /** @brief Check whether the current display and screen recording permission allow a curtain. */
@@ -31,11 +33,9 @@ namespace aurora_privacy {
    */
   session_ptr begin(std::string_view selected_display, int width, int height, int fps,
                     bool show_cursor = true, std::chrono::milliseconds timeout = std::chrono::seconds(15));
-  /** @brief Clean up the curtain after protected capture has stopped. */
+  /** @brief Stop filtered capture and schedule removal of the curtain on the AppKit thread. */
   void end(const session_ptr &session);
-  /** @brief Request a live return to ordinary capture from a still protected session. */
-  bool request_release(const session_ptr &session);
-  /** @brief Wait for confirmation that the deliberately released curtain no longer appears on screen. */
+  /** @brief Wait until AppKit has ordered out and closed the curtain. */
   bool wait_released(const session_ptr &session, std::chrono::milliseconds timeout);
   /**
    * @brief Queue the saved image or default artwork for the active curtain.
@@ -49,8 +49,16 @@ namespace aurora_privacy {
   /** @brief Whether the live filtered capture has delivered a frame after curtain startup. */
   bool capture_ready(const session_ptr &session);
   /** @brief Record that the capture worker accepted a real filtered frame. */
-  void confirm_capture(const session_ptr &session);
-  CGDirectDisplayID display_id(const session_ptr &session);
-  CMSampleBufferRef copy_first_frame(const session_ptr &session);
-  CMSampleBufferRef copy_frame(const session_ptr &session, std::chrono::nanoseconds timeout);
+  void confirm_capture(const capture_ptr &capture);
+  capture_ptr current_capture(const session_ptr &session);
+  /** @brief Gate delivery while physical coverage is being rechecked or a source was replaced. */
+  bool frames_allowed(const session_ptr &session, const capture_ptr &capture);
+  /** @brief Verify a replacement source with the existing curtain exclusion before changing the active source. */
+  capture_ptr prepare_capture(const session_ptr &session, CGDirectDisplayID display, int width, int height, int fps,
+                              bool show_cursor, std::chrono::milliseconds timeout);
+  /** @brief Publish the verified replacement together with its exact input target. */
+  bool activate_capture(const session_ptr &session, const capture_ptr &capture, const std::function<bool()> &commit_target = {});
+  CGDirectDisplayID display_id(const capture_ptr &capture);
+  CMSampleBufferRef copy_first_frame(const capture_ptr &capture);
+  CMSampleBufferRef copy_frame(const capture_ptr &capture, std::chrono::nanoseconds timeout);
 }

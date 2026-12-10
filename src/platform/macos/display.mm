@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -26,6 +27,7 @@
 #include "src/platform/macos/nv12_zero_device.h"
 #ifdef AURORA_SUNSHINE_HOST
   #import <AppKit/NSEvent.h>
+  #import <ApplicationServices/ApplicationServices.h>
   #include "src/platform/macos/aurora_capture_geometry.h"
   #include "src/platform/macos/aurora_capture_target.h"
   #include "src/platform/macos/aurora_virtual_monitor.h"
@@ -96,6 +98,7 @@ namespace platf {
       mac_capture::point_t last_click_position {};
       double scroll_vertical = 0;
       double scroll_horizontal = 0;
+      std::optional<CFUUIDBytes> display_uuid;
     };
 
     std::mutex exact_mutex;  ///< Protects the exclusive selection and readiness.
@@ -118,10 +121,18 @@ namespace platf {
         width, height, verified_virtual);
     }
 
+    std::optional<CFUUIDBytes> display_uuid(CGDirectDisplayID id) {
+      const auto uuid = CGDisplayCreateUUIDFromDisplayID(id);
+      if (!uuid) return std::nullopt;
+      const auto bytes = CFUUIDGetUUIDBytes(uuid);
+      CFRelease(uuid);
+      return bytes;
+    }
+
     /** @brief Require exact lease evidence for a known or Aurora-branded virtual display. */
     std::shared_ptr<exact_target_t> prepare_exact_target(CGDirectDisplayID id, const aurora_capture_lease_check &owns_virtual,
       bool preflight_only = false) {
-      if (!id || config::aurora_privacy_screensaver ||
+      if (!id ||
           !(preflight_only ? CGPreflightScreenCaptureAccess() : is_screen_capture_allowed())) {
         return {};
       }
@@ -147,7 +158,9 @@ namespace platf {
       }
       const auto geometry = exact_geometry(id, verified_virtual ? &*verified_virtual : nullptr);
       if (!geometry || (verified_virtual && !mac_capture::same_geometry(*geometry, *verified_virtual))) return {};
-      return std::make_shared<exact_target_t>(exact_target_t {id, *geometry, virtual_serial});
+      auto target = std::make_shared<exact_target_t>(exact_target_t {id, *geometry, virtual_serial});
+      target->display_uuid = display_uuid(id);
+      return target;
     }
 
     /** @brief Read the current pinned revision for enumeration or capture open. */
@@ -156,10 +169,14 @@ namespace platf {
       return exact_target;
     }
 
-    /** @brief Require the same active display, logical bounds and source mode. */
+    std::optional<mac_capture::geometry_t> current_target_geometry(const exact_target_t &target) {
+      if (target.virtual_serial && CGDisplaySerialNumber(target.id) != *target.virtual_serial) return {};
+      return exact_geometry(target.id, target.virtual_serial ? &target.geometry : nullptr);
+    }
+
+    /** @brief Test whether the current capture and the coordinate map still match the selected display. */
     bool target_geometry_matches(const exact_target_t &target) {
-      if (target.virtual_serial && CGDisplaySerialNumber(target.id) != *target.virtual_serial) return false;
-      const auto current = exact_geometry(target.id, target.virtual_serial ? &target.geometry : nullptr);
+      const auto current = current_target_geometry(target);
       return current && mac_capture::same_geometry(*current, target.geometry);
     }
 
@@ -201,8 +218,8 @@ namespace platf {
     }
 
     /** @brief End held gestures at the old point with the selection mutex held. */
-    void pause_pointer(exact_target_t &target) {
-      target.input_enabled = false;
+    void pause_pointer(exact_target_t &target, bool retain_admission = false) {
+      if (!retain_admission) target.input_enabled = false;
       if (target.pointer) {
         for (std::size_t i = 0; i < target.buttons.size(); ++i) {
           if (target.buttons[i]) {
@@ -226,7 +243,7 @@ namespace platf {
         return false;
       }
       if (!target.ready || target.failed || !target_geometry_matches(target)) {
-        pause_pointer(target);
+        pause_pointer(target, !target.failed);
         return false;
       }
       return true;
@@ -238,6 +255,19 @@ namespace platf {
       target->failed = true;
       target->ready = false;
       pause_pointer(*target);
+    }
+
+    /** @brief Retire the old capture and touch port while keeping the admitted output selected. */
+    bool rebuild_target_geometry(exact_target_t &target, const mac_capture::geometry_t &geometry) {
+      const auto uuid = display_uuid(target.id);
+      if (!target.display_uuid || !uuid || std::memcmp(&*target.display_uuid, &*uuid, sizeof(*uuid)) != 0) return false;
+      auto replacement = std::make_shared<exact_target_t>(exact_target_t {target.id, geometry, target.virtual_serial});
+      replacement->display_uuid = uuid;
+      replacement->capture_fps = target.capture_fps;
+      replacement->input_enabled = target.input_enabled;
+      pause_pointer(target);
+      exact_target = std::move(replacement);
+      return true;
     }
   }
 
@@ -337,6 +367,31 @@ namespace platf {
         *delivered = true;
       }
     }
+    return true;
+  }
+
+  bool aurora_capture_relative_mouse(int dx, int dy) {
+    std::lock_guard lock {exact_mutex};
+    if (!exact_target || !pointer_ready(*exact_target)) return false;
+    auto &target = *exact_target;
+    const auto &geometry = target.geometry;
+    const auto previous = target.pointer.value_or(mac_capture::point_t {
+      geometry.x + geometry.width / 2.0, geometry.y + geometry.height / 2.0
+    });
+    const auto point = mac_capture::absolute_point(geometry, geometry.x, geometry.y, geometry.width, geometry.height,
+      previous.x + dx, previous.y + dy);
+    if (!point) return false;
+    const auto held = std::find(target.buttons.begin(), target.buttons.end(), true);
+    const auto dragging = held != target.buttons.end();
+    const auto button = dragging ? pointer_buttons[held - target.buttons.begin()] : kCGMouseButtonLeft;
+    auto event = make_pointer_event(dragging ? pointer_event_type(button, false, true) : kCGEventMouseMoved,
+      button, *point, dragging ? target.click_count : 0);
+    if (event) {
+      CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx);
+      CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, dy);
+    }
+    if (!post_pointer(target, *point, event, true)) return false;
+    target.pointer = point;
     return true;
   }
 
@@ -648,16 +703,24 @@ namespace platf {
         [sc_capture release];
         std::lock_guard lock {exact_mutex};
         target->ready = false;
-        pause_pointer(*target);
+        pause_pointer(*target, !target->failed);
       }
 
       /** @brief Report intentional retargeting separately from failure or guard teardown. */
-      capture_e status() const {
+      capture_e status(bool live = false) const {
         std::lock_guard lock {exact_mutex};
         if (staging_media ? exact_target != previous : exact_target != target) {
           return exact_target ? capture_e::reinit : capture_e::error;
         }
-        if (target->failed || [sc_capture failed] || !target_geometry_matches(*target)) {
+        const auto geometry = current_target_geometry(*target);
+        const bool matches = geometry && mac_capture::same_geometry(*geometry, target->geometry);
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+        if (live && matches && aurora_privacy::current()) return capture_e::reinit;
+  #endif
+        if (live && !staging_media && !target->failed && geometry && !matches && rebuild_target_geometry(*target, *geometry)) {
+          return capture_e::reinit;
+        }
+        if (target->failed || [sc_capture failed] || !matches) {
           target->ready = false;
           target->failed = true;
           pause_pointer(*target);
@@ -697,8 +760,9 @@ namespace platf {
 
       /** @brief Bind the selected source and wait for a real, matching first frame before publication. */
       bool open(const video::config_t &config) {
-        if (status() != capture_e::ok || config.framerate <= 0 ||
-            !mac_capture::compatible_output(target->geometry, config.width, config.height)) {
+        const bool compatible = mac_capture::compatible_output(target->geometry, config.width, config.height);
+        if (status() != capture_e::ok || config.framerate <= 0 || config.width <= 0 || config.height <= 0 ||
+            config.width % 2 || config.height % 2) {
           return false;
         }
         const auto &geometry = target->geometry;
@@ -718,7 +782,7 @@ namespace platf {
           @try {
             // Exact capture uses a client-drawn cursor after the presentation barrier, even
             // when the stream originally negotiated relative pointer mode.
-            if (target->virtual_serial || target->capture_fps) {
+            if (target->virtual_serial || target->capture_fps || !compatible) {
               // Stage a separate ScreenCaptureKit stream without reconfiguring the live source.
               sc_capture = [[SCCapture alloc] initWithDisplayID:display_id width:output_width height:output_height
                                                     frameRate:config.framerate pixelFormat:format exactCadence:target->capture_fps != 0];
@@ -794,17 +858,20 @@ namespace platf {
       capture_e capture(const push_captured_image_cb_t &push, const pull_free_image_cb_t &pull, bool *) override {
         auto stop = util::fail_guard([&] { mark_exact_failed(target); });
         auto sample = first_frame;
-        auto deadline = std::chrono::steady_clock::now() + 5s;
         while (true) {
-          const auto current = status();
+          const auto current = status(true);
           if (current != capture_e::ok) {
+            if (current == capture_e::reinit) stop.disable();
             return current;
           }
           if (!sample) {
             sample = take_frame();
             if (!sample) {
-              if (std::chrono::steady_clock::now() >= deadline) {
-                return capture_e::error;
+              // A static desktop need not produce another frame. Keep the worker
+              // responsive to retargeting and report actual failures via status().
+              if (!push({}, false)) {
+                stop.disable();
+                return capture_e::ok;
               }
               continue;
             }
@@ -816,14 +883,14 @@ namespace platf {
           if (!pull(image)) {
             return capture_e::ok;
           }
-          const auto before_push = status();
+          const auto before_push = status(true);
           if (before_push != capture_e::ok) {
+            if (before_push == capture_e::reinit) stop.disable();
             return before_push;
           }
           use_frame(std::move(sample), *image);
           static_cast<av_img_t &>(*image).source_display_id = display_id;
           static_cast<av_img_t &>(*image).ordinary_display_source = false;
-          deadline = std::chrono::steady_clock::now() + 5s;
           if (!push(std::move(image), true)) {
             // The existing switch mailbox may have asked for a rebuild of this revision.
             stop.disable();
@@ -913,12 +980,22 @@ namespace platf {
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
   struct privacy_display_t: public display_t {
     aurora_privacy::session_ptr privacy;
+    aurora_privacy::capture_ptr capture_view;
+    std::shared_ptr<exact_target_t> target;
+    int output_width {}, output_height {};
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;
+
+    ~privacy_display_t() override {
+      if (!target) return;
+      std::lock_guard lock {exact_mutex};
+      target->ready = false;
+      pause_pointer(*target, !target->failed);
+    }
 
     int use_sample(CMSampleBufferRef sample, img_t &out) const {
       auto image = sample ? CMSampleBufferGetImageBuffer(sample) : nullptr;
-      if (!image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
-          CVPixelBufferGetHeight(image) != static_cast<size_t>(height) ||
+      if (!image || CVPixelBufferGetWidth(image) != static_cast<size_t>(output_width) ||
+          CVPixelBufferGetHeight(image) != static_cast<size_t>(output_height) ||
           CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
         return -1;
       }
@@ -927,11 +1004,10 @@ namespace platf {
       av_image.pixel_buffer.reset();
       av_image.sample_buffer = std::make_shared<av_sample_buf_t>(sample);
       av_image.pixel_buffer = std::move(pixel_buffer);
-      // This exact built-in filter excludes other displays, including staged virtual outputs.
-      av_image.source_display_id = aurora_privacy::display_id(privacy);
-      av_image.ordinary_display_source = true;
-      out.width = width;
-      out.height = height;
+      av_image.source_display_id = aurora_privacy::display_id(capture_view);
+      av_image.ordinary_display_source = !target;
+      out.width = output_width;
+      out.height = output_height;
       out.row_pitch = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(image, 0));
       out.pixel_pitch = 1;
       out.data = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(image, 0));
@@ -940,14 +1016,17 @@ namespace platf {
 
     capture_e capture(const push_captured_image_cb_t &push_image, const pull_free_image_cb_t &pull_image, bool *) override {
       bool first = true;
-      while (aurora_privacy::healthy(privacy)) {
-        auto sample = std::exchange(first, false) ? aurora_privacy::copy_first_frame(privacy) : aurora_privacy::copy_frame(privacy, 50ms);
+      while (aurora_privacy::healthy(privacy) && aurora_privacy::current_capture(privacy) == capture_view) {
+        if (!aurora_privacy::frames_allowed(privacy, capture_view)) {
+          if (!push_image({}, false)) return capture_e::ok;
+          std::this_thread::sleep_for(20ms);
+          continue;
+        }
+        auto sample = std::exchange(first, false) ? aurora_privacy::copy_first_frame(capture_view) : aurora_privacy::copy_frame(capture_view, 50ms);
         auto release_sample = util::fail_guard([sample]() {
           if (sample) CFRelease(sample);
         });
-        if (!aurora_privacy::healthy(privacy)) {
-          break;
-        }
+        if (!aurora_privacy::frames_allowed(privacy, capture_view)) continue;
         if (!sample) {
           if (!push_image({}, false)) return capture_e::ok;
           continue;
@@ -956,17 +1035,22 @@ namespace platf {
         if (!pull_image(image)) {
           return capture_e::ok;
         }
-        if (!aurora_privacy::healthy(privacy) || use_sample(sample, *image) != 0) {
-          break;
-        }
+        if (!aurora_privacy::frames_allowed(privacy, capture_view)) continue;
+        if (use_sample(sample, *image) != 0) break;
         if (!push_image(std::move(image), true)) {
           return capture_e::ok;
         }
-        aurora_privacy::confirm_capture(privacy);
+        aurora_privacy::confirm_capture(capture_view);
       }
-      // Only an explicit release that removed the curtain can select ordinary capture again.
-      if (aurora_privacy::wait_released(privacy, 1s)) return capture_e::reinit;
-      return capture_e::error;
+      if (aurora_privacy::healthy(privacy) && aurora_privacy::current_capture(privacy) != capture_view)
+        return capture_e::reinit;
+      aurora_privacy::end(privacy);
+      while (!aurora_privacy::wait_released(privacy, 50ms)) {
+        if (!push_image({}, false)) {
+          return capture_e::ok;
+        }
+      }
+      return capture_e::reinit;
     }
 
     std::shared_ptr<img_t> alloc_img() override {
@@ -974,7 +1058,7 @@ namespace platf {
     }
 
     int dummy_img(img_t *image) override {
-      auto sample = aurora_privacy::copy_first_frame(privacy);
+      auto sample = aurora_privacy::copy_first_frame(capture_view);
       if (!sample) return -1;
       auto release_sample = util::fail_guard([sample]() { CFRelease(sample); });
       return use_sample(sample, *image);
@@ -1016,18 +1100,29 @@ namespace platf {
       return nullptr;
     }
 
+#ifdef AURORA_MACOS_PRIVACY_PREVIEW
+    auto privacy = aurora_privacy::current();
+#endif
 #ifdef AURORA_SUNSHINE_HOST
-    if (display_name == exact_capture_name) {
+    if (display_name == exact_capture_name
   #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-      if (aurora_privacy::current()) return nullptr;
+        && !privacy
   #endif
-      const auto pinned = current_exact_target();
+    ) {
+      auto pinned = current_exact_target();
       if (!pinned) {
         return nullptr;
       }
-      if (config::aurora_privacy_screensaver || hwdevice_type != mem_type_e::videotoolbox) {
+      if (hwdevice_type != mem_type_e::videotoolbox) {
         mark_exact_failed(pinned);
         return nullptr;
+      }
+      {
+        std::lock_guard lock {exact_mutex};
+        if (pinned != exact_target) return nullptr;
+        const auto geometry = current_target_geometry(*pinned);
+        if (!pinned->failed && geometry && !mac_capture::same_geometry(*geometry, pinned->geometry) &&
+            rebuild_target_geometry(*pinned, *geometry)) pinned = exact_target;
       }
       auto exact = std::make_shared<exact_mac_display_t>(pinned);
       if (!exact->open(config)) {
@@ -1040,24 +1135,38 @@ namespace platf {
 #endif
 
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-    if (auto privacy = aurora_privacy::current()) {
+    if (privacy) {
       if (hwdevice_type != mem_type_e::videotoolbox || !aurora_privacy::healthy(privacy)) {
         return nullptr;
       }
-      const auto display_id = aurora_privacy::display_id(privacy);
-      if (!display_name.empty() && display_name != std::to_string(display_id)) {
+      const auto capture_view = aurora_privacy::current_capture(privacy);
+      if (!capture_view) return nullptr;
+      const auto display_id = aurora_privacy::display_id(capture_view);
+      const bool selected = display_name == exact_capture_name;
+      if (!selected && !display_name.empty() && display_name != std::to_string(display_id)) {
         return nullptr;
       }
       auto display = std::make_shared<privacy_display_t>();
       display->privacy = std::move(privacy);
+      display->capture_view = capture_view;
       display->display_power_guard = display_device::keep_display_awake("Aurora protected capture");
-      display->width = config.width;
-      display->height = config.height;
+      display->width = display->output_width = config.width;
+      display->height = display->output_height = config.height;
       const auto bounds = CGDisplayBounds(display_id);
+      display->offset_x = static_cast<int>(bounds.origin.x);
+      display->offset_y = static_cast<int>(bounds.origin.y);
       display->env_width = display->logical_width = static_cast<int>(bounds.size.width);
       display->env_height = display->logical_height = static_cast<int>(bounds.size.height);
       display->env_logical_width = display->logical_width;
       display->env_logical_height = display->logical_height;
+      if (selected) {
+        std::lock_guard lock {exact_mutex};
+        if (!exact_target || exact_target->id != display_id || exact_target->failed || !target_geometry_matches(*exact_target)) return nullptr;
+        display->target = exact_target;
+        display->width = display->env_width = exact_target->geometry.pixel_width;
+        display->height = display->env_height = exact_target->geometry.pixel_height;
+        exact_target->ready = true;
+      }
       return display;
     }
 #endif

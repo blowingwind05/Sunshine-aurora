@@ -133,6 +133,8 @@ namespace stream {
     bool aurora_mac_privacy_owned(const session_t &session);
     /** @brief Whether the stream owns a curtain and the protected capture can continue. */
     bool aurora_mac_privacy_healthy(const session_t &session);
+    /** @brief Begin removing the macOS curtain and release the stream's privacy ownership. */
+    void aurora_mac_privacy_release(session_t &session);
     /** @brief Apply an authenticated command under the RTSP registry lock. */
     std::string_view aurora_mac_session_privacy(session_t &session, rtsp_stream::aurora_privacy_action action);
 #endif
@@ -146,8 +148,15 @@ namespace stream {
     void aurora_privacy_release(session_t &session);
     bool aurora_displays_owned(const session_t &session);
     bool aurora_displays_closed(const session_t &session);
+    /** @brief Release a physical capture override and move capture to the display-off virtual output. */
     bool aurora_displays_close(session_t &session);
-    bool aurora_displays_restore(session_t &session);
+    /**
+     * @brief Restore the local display layout and re-enumerate capture.
+     * @param session The stream that owns the display-off layout.
+     * @param coverage_lost Whether to clear privacy ownership while Windows retries a failed restoration.
+     * @return Whether the layout was restored immediately or there was no layout to restore.
+     */
+    bool aurora_displays_restore(session_t &session, bool coverage_lost = false);
 #endif
   }  // namespace session
 }  // namespace stream

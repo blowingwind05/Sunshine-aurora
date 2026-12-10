@@ -817,24 +817,23 @@ namespace rtsp_stream {
       if (client_cert(slot) != cert) return aurora::session_display::result {aurora::session_display::status::denied};
       if (!aurora::host_service::ordinary_desktop_allowed())
         return aurora::session_display::result {aurora::session_display::status::not_ready};
+      // Full display-off owns the topology. A screensaver only covers it.
   #if defined(_WIN32)
-      const bool privacy = config::aurora_display_exclusive || config::aurora_privacy_screensaver ||
-                           aurora_privacy_owned(slot) || aurora_displays_owned(slot);
-  #elif defined(AURORA_MACOS_PRIVACY_PREVIEW)
-      const bool privacy = aurora_mac_privacy_owned(slot);
+      const bool topology_locked = config::aurora_display_exclusive || aurora_displays_owned(slot);
   #else
-      constexpr bool privacy = false;
+      constexpr bool topology_locked = false;
   #endif
-      if (privacy && request.action != aurora::session_display::operation::list) {
+      if (topology_locked && request.action != aurora::session_display::operation::list) {
         return aurora::session_display::result {aurora::session_display::status::busy};
       }
       auto result = aurora_display_command(slot, request, [&] {
         return state(slot) == state_e::RUNNING && aurora::host_service::ordinary_desktop_allowed() && authorize();
       });
-      if (privacy) {
+      if (topology_locked) {
         result.can_create = false;
         result.can_select = false;
         result.can_configure = false;
+        for (auto &display : result.displays) display.removable = false;
       }
       return result;
     }
@@ -846,10 +845,20 @@ namespace rtsp_stream {
       for (const auto &slot : *_session_slots) {
         if (state(*slot) != state_e::RUNNING) continue;
   #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-        if (aurora_mac_privacy_owned(*slot) &&
-            (!aurora_mac_privacy_healthy(*slot) || !nvhttp::aurora_session_display_client_authorized(client_cert(*slot)))) {
-          BOOST_LOG(warning) << "Aurora macOS privacy capture or authorization ended; ending its stream";
-          stream::session::stop(*slot);
+        if (aurora_mac_privacy_owned(*slot)) {
+          if (!nvhttp::aurora_session_display_client_authorized(client_cert(*slot))) {
+            BOOST_LOG(warning) << "Aurora macOS privacy authorization was revoked; ending its stream";
+            stream::session::stop(*slot);
+            continue;
+          }
+          if (!aurora_mac_privacy_healthy(*slot)) {
+            BOOST_LOG(warning) << "Aurora macOS privacy capture lost coverage; releasing the curtain";
+            aurora_mac_privacy_release(*slot);
+          }
+        }
+  #endif
+  #if defined(_WIN32)
+        if (aurora_displays_owned(*slot)) {
           continue;
         }
   #endif
@@ -888,6 +897,19 @@ namespace rtsp_stream {
 #endif
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    /** @brief Drop live privacy ownership when its curtain or sole virtual output loses coverage. */
+    static void release_lost_privacy(stream::session_t &slot) {
+      using namespace stream::session;
+      if (aurora_privacy_owned(slot) && !display_device::aurora_screensaver_active()) {
+        BOOST_LOG(warning) << "Aurora privacy curtain lost coverage; releasing the curtain";
+        aurora_privacy_release(slot);
+      }
+      if (aurora_displays_owned(slot) && !aurora_displays_closed(slot)) {
+        BOOST_LOG(warning) << "Aurora display-off lost its virtual output or exclusive layout; restoring local displays";
+        aurora_displays_restore(slot, true);
+      }
+    }
+
     /** @brief Submit control only to the sole live session owned by the paired TLS peer. */
     std::string session_bitrate(std::string_view cert, const aurora::video_bitrate::request_t &request) {
       std::shared_ptr<stream::session_t> owner;
@@ -937,8 +959,7 @@ namespace rtsp_stream {
         }
         return "unavailable";
       }
-      // An exited curtain worker can be started again on the next request without reconnecting.
-      if (aurora_privacy_owned(slot) && !display_device::aurora_screensaver_active()) aurora_privacy_release(slot);
+      release_lost_privacy(slot);
 
       const auto confirmed_mode = [&]() -> std::string_view {
         if (aurora_displays_owned(slot)) return aurora_displays_closed(slot) ? "display-off" : "unavailable";
@@ -946,7 +967,6 @@ namespace rtsp_stream {
         return "off";
       };
       if (action == aurora_privacy_action::status) return confirmed_mode();
-      if (action != aurora_privacy_action::off && aurora_display_exclusive(slot)) return confirmed_mode();
       if (action == aurora_privacy_action::display_off) {
         if (!aurora_displays_close(slot)) return confirmed_mode();
         aurora_privacy_release(slot);
@@ -971,21 +991,20 @@ namespace rtsp_stream {
       return aurora_privacy_can_control(slot) && display_device::aurora_screensaver_active() ? "on" : "unavailable";
     }
 
-    /** @brief Enforce authorization and keep display-off mode tied to its selected virtual display. */
+    /** @brief Enforce authorization and release privacy coverage that is no longer active. */
     void check_live_privacy() {
+      using namespace stream::session;
       auto lg = _session_slots.lock();
       for (const auto &slot : *_session_slots) {
-        const bool screensaver = stream::session::aurora_privacy_owned(*slot);
-        const bool display_off = stream::session::aurora_displays_owned(*slot);
-        if ((!screensaver && !display_off) || stream::session::state(*slot) != stream::session::state_e::RUNNING)
+        if (state(*slot) != state_e::RUNNING || (!aurora_privacy_owned(*slot) && !aurora_displays_owned(*slot))) {
           continue;
-        const bool service_curtain_lost = screensaver && aurora::host_service::active() &&
-          aurora::host_service::ordinary_desktop_allowed() && !display_device::aurora_screensaver_active();
-        if ((display_off && !stream::session::aurora_displays_closed(*slot)) || service_curtain_lost ||
-            !nvhttp::aurora_screensaver_client_authorized(stream::session::client_cert(*slot))) {
-          BOOST_LOG(warning) << "Aurora session privacy lost its display or authorization; ending its stream";
-          stream::session::stop(*slot);
         }
+        if (!nvhttp::aurora_screensaver_client_authorized(client_cert(*slot))) {
+          BOOST_LOG(warning) << "Aurora session privacy authorization was revoked; ending its stream";
+          stream::session::stop(*slot);
+          continue;
+        }
+        release_lost_privacy(*slot);
       }
     }
 #endif

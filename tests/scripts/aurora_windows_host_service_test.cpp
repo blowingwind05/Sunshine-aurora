@@ -85,9 +85,10 @@ int main() {
 
   std::optional<std::chrono::steady_clock::time_point> since;
   const auto now = std::chrono::steady_clock::now();
-  if (recovery_expired(since, false, now) || recovery_expired(since, false, now + 29s)) return EXIT_FAILURE;
-  if (!recovery_expired(since, false, now + 30s)) return EXIT_FAILURE;
-  if (recovery_expired(since, true, now + 30s) || since) return EXIT_FAILURE;
-  if (recovery_expired(since, false, now + 31s) || since != now + 31s) return EXIT_FAILURE;
+  if (first_frame_expired(since, false, now) || first_frame_expired(since, false, now + 29s)) return EXIT_FAILURE;
+  if (!first_frame_expired(since, false, now + 30s)) return EXIT_FAILURE;
+  if (first_frame_expired(since, true, now + 30s) || since) return EXIT_FAILURE;
+  desktop = Desktop::Denied;
+  if (desktop_generation() || first_frame_expired(since, true, now + 90s) || since) return EXIT_FAILURE;
   return EXIT_SUCCESS;
 }

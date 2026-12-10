@@ -102,6 +102,7 @@ namespace {
 
     const auto first = run(first_request);
     require(first.state == status::ok && first.affected == 100 && driver.creations == 1, "first request must create a display");
+    require(session.owns_virtual_displays() && session.exclusive(), "a created virtual display prevents display-off");
     driver.next_id = 101;
     const auto second = run(second_request);
     require(second.state == status::ok && second.affected == 101 && driver.creations == 2,
@@ -127,6 +128,7 @@ namespace {
       "replaying a retired request must neither recreate it nor reuse another request's display");
 
     require(run("operation=remove&id=101").state == status::ok && driver.mounted.empty(), "remove the remaining explicit lease");
+    require(!session.owns_virtual_displays() && !session.exclusive(), "removing all session leases permits display-off");
     const auto retired_without_leases = run(second_request);
     require(retired_without_leases.state == status::not_ready && retired_without_leases.affected == second.affected &&
       driver.creations == 2 && driver.mounted.empty(), "a retired request must stay retired after all displays are removed");

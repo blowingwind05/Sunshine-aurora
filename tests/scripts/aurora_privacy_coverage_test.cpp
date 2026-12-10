@@ -27,10 +27,12 @@ namespace {
   constexpr window_t outside {45, 222, level, 1, {1255, 10, 200, 200}};
   constexpr window_t higher {46, 222, level + 1, 1, screen};
   constexpr window_t lower {47, 222, level - 1, 1, screen};
-  constexpr coverage::rect_t indicator_bounds {screen.x + screen.width - 27, screen.y + 1, 28, 28};
+  constexpr coverage::rect_t indicator_bounds {1219, 15, 36, 34};
   constexpr window_t system_indicator {48, 333, level - 1, 1, indicator_bounds, true};
   constexpr window_t lookalike_indicator {49, 222, level - 1, 1, indicator_bounds};
-  constexpr window_t different_system_window {50, 333, level - 1, 1, {1228, 11, 31, 28}, true};
+  constexpr window_t moved_indicator {50, 333, level, 0.85, {520, 2, 51, 44}, true};
+  constexpr window_t large_system_window {51, 333, level - 1, 1, {400, 10, 360, 120}, true};
+  constexpr window_t lower_system_window {52, 333, level - 1, 1, {1200, 200, 35, 35}, true};
 
   /** @brief Report a failing fixture and stop the test. */
   void require(bool condition, const char *message) {
@@ -52,6 +54,7 @@ int main() {
   const std::array fixtures {
     fixture_t {"empty snapshot", {}, result::unconfirmed},
     fixture_t {"covered", {curtain}, result::covered},
+    fixture_t {"overscan covers the whole screen", {{42, 111, level, 1, {-26, 9, 1282, 722}}}, result::covered},
     fixture_t {"same-layer overlap", {overlap, curtain}, result::same_layer_overlap},
     fixture_t {"same-layer overlap behind curtain", {curtain, overlap}, result::covered},
     fixture_t {"transparent same-layer window", {transparent, curtain}, result::covered},
@@ -59,9 +62,11 @@ int main() {
     fixture_t {"higher-layer overlap", {higher, curtain}, result::unconfirmed},
     fixture_t {"inconsistent lower window in front", {lower, curtain}, result::unconfirmed},
     fixture_t {"verified system recording indicator", {system_indicator, curtain}, result::covered},
+    fixture_t {"scaled status indicator in a different position and layer", {moved_indicator, curtain}, result::covered},
     fixture_t {"indicator does not replace the curtain", {system_indicator}, result::unconfirmed},
     fixture_t {"ordinary window with same indicator geometry", {lookalike_indicator, curtain}, result::unconfirmed},
-    fixture_t {"other WindowServer window in front", {different_system_window, curtain}, result::unconfirmed},
+    fixture_t {"large WindowServer window", {large_system_window, curtain}, result::unconfirmed},
+    fixture_t {"small WindowServer window outside the top area", {lower_system_window, curtain}, result::unconfirmed},
     fixture_t {"indicator does not allow other overlap", {system_indicator, overlap, curtain}, result::same_layer_overlap},
     fixture_t {"overlap with missing curtain", {overlap}, result::unconfirmed},
     fixture_t {"replacement ID", {{41, 111, level, 1, screen}}, result::unconfirmed},
@@ -76,6 +81,15 @@ int main() {
     require(coverage::inspect(fixture.windows, curtain.id, curtain.owner_pid, level, screen) == fixture.expected, fixture.name);
   }
   require(coverage::inspect({curtain}, curtain.id, curtain.owner_pid, level, {}) == result::unconfirmed, "missing display geometry");
+
+  constexpr coverage::rect_t external {1255, 10, 1920, 1080};
+  constexpr window_t external_curtain {53, 111, level, 1, external};
+  const std::vector<window_t> two_covered {external_curtain, curtain};
+  require(coverage::inspect(two_covered, curtain.id, curtain.owner_pid, level, screen) == result::covered &&
+          coverage::inspect(two_covered, external_curtain.id, external_curtain.owner_pid, level, external) == result::covered,
+          "coverage is verified independently on built-in and external displays");
+  require(coverage::inspect({curtain}, external_curtain.id, external_curtain.owner_pid, level, external) == result::unconfirmed,
+          "one covered screen cannot authorize capture with an uncovered external screen");
 
   const auto check_reorder = [](result first, result after, bool expected, int expected_reorders) {
     int snapshots = 0;
@@ -122,13 +136,9 @@ int main() {
   require(coverage::fresh(checked, checked), "fresh confirmation");
   require(coverage::fresh(checked, checked + coverage::confirmation_timeout - 1ms), "confirmation just before timeout");
   require(!coverage::fresh(checked, checked + coverage::confirmation_timeout), "expired confirmation");
-  coverage::capture_lifetime deliberate;
-  require(deliberate.valid() && !deliberate.release_requested(), "filtered capture starts active");
-  require(deliberate.request_release() && deliberate.release_requested(), "deliberate release permits an ordinary capture transition");
-  require(!deliberate.valid() && !deliberate.invalidate(), "filtered frames stop before the curtain is removed");
-
-  coverage::capture_lifetime lost;
-  require(lost.invalidate() && !lost.valid(), "terminal capture failure stops filtered capture");
-  require(!lost.request_release() && !lost.release_requested(), "terminal failure cannot resume ordinary capture");
+  coverage::capture_lifetime capture;
+  require(capture.valid(), "filtered capture starts active");
+  require(capture.invalidate() && !capture.valid(), "coverage loss stops filtered capture");
+  require(!capture.invalidate(), "later curtain cleanup leaves filtered capture stopped");
   std::puts("PASS: curtain metadata, ordering, confirmation age, and capture transitions");
 }

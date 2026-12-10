@@ -104,14 +104,35 @@ namespace aurora::session_display {
       return path == data.m_paths.end() ? nullptr : &*path;
     }
 
-    bool independent_extension(const PathAndModeData &data, const DISPLAYCONFIG_PATH_INFO &path) {
+    bool retains_outputs(const PathAndModeData &before, const PathAndModeData &current) {
+      return usable_desktop(current) && std::ranges::all_of(before.m_paths, [&](const auto &path) {
+        return find_path(current, address(path.targetInfo)) != nullptr;
+      });
+    }
+
+    bool independent_output(const PathAndModeData &data, const DISPLAYCONFIG_PATH_INFO &path) {
       const auto *mode = source_mode(data, path);
-      return mode && !win::isPrimary(*mode) && std::ranges::none_of(data.m_paths, [&](const auto &other) {
+      return mode && std::ranges::none_of(data.m_paths, [&](const auto &other) {
         if (&other == &path) return false;
         const auto *other_mode = source_mode(data, other);
         return !other_mode || address(other.sourceInfo) == address(path.sourceInfo) ||
           same_point(mode->position, other_mode->position);
       });
+    }
+
+    bool move_primary_to_origin(PathAndModeData &data, const DISPLAYCONFIG_PATH_INFO &primary) {
+      const auto *mode = source_mode(data, primary);
+      if (!mode) return false;
+      const auto origin = mode->position;
+      for (auto &entry : data.m_modes) {
+        if (entry.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) continue;
+        auto &position = entry.sourceMode.position;
+        const auto x = std::int64_t {position.x} - origin.x;
+        const auto y = std::int64_t {position.y} - origin.y;
+        if (!std::in_range<LONG>(x) || !std::in_range<LONG>(y)) return false;
+        position = {static_cast<LONG>(x), static_cast<LONG>(y)};
+      }
+      return true;
     }
 
     // Remove unused mode entries and fix up indexes in the retained paths.
@@ -224,13 +245,18 @@ namespace aurora::session_display {
         if (!before || !usable_desktop(*before)) return false;
         const auto *path = find_path(*before, owner->second.path);
         if (path) {
-          if (identity(*path) != owner->second || !independent_extension(*before, *path)) return false;
+          if (identity(*path) != owner->second || !independent_output(*before, *path)) return false;
+          const bool was_primary = win::isPrimary(*source_mode(*before, *path));
           auto after = *before;
           after.m_paths.erase(after.m_paths.begin() + (path - before->m_paths.data()));
           if (!compact_modes(after)) return false;
+          if (was_primary) {
+            const auto physical = std::ranges::find_if(after.m_paths, [&](const auto &candidate) { return !is_mttvdd(candidate); });
+            if (after.m_paths.empty() || !move_primary_to_origin(after, physical == after.m_paths.end() ? after.m_paths.front() : *physical)) return false;
+          }
           std::ignore = apply(*before, after, *path, owner->second);
           const auto verified = api->queryDisplayConfig(QueryType::Active);
-          if (!verified || !same_configuration(after, *verified)) return false;
+          if (!verified || find_path(*verified, owner->second.path) || !retains_outputs(after, *verified)) return false;
         }
         leases.erase(owner);
         return true;
@@ -269,7 +295,7 @@ namespace aurora::session_display {
           const bool shared_source = std::ranges::count(active->m_paths, source, [](const auto &row) {
             return address(row.sourceInfo);
           }) > 1;
-          const bool ready = !shared_source && (!owned || independent_extension(*active, path));
+          const bool ready = !shared_source && (!owned || independent_output(*active, path));
           const auto *mode = source_mode(*active, path);
           auto title = owned ? std::string {"Aurora Virtual Display"} : api->getFriendlyName(path);
           if (title.empty()) title = name;
@@ -284,8 +310,8 @@ namespace aurora::session_display {
     namespace {
       class windows_lease final: public lease {
       public:
-        windows_lease(std::shared_ptr<display_state> state, display_id id, display_mode mode):
-            state {std::move(state)}, id_ {id}, mode {mode} {}
+        windows_lease(std::shared_ptr<display_state> state, display_id id):
+            state {std::move(state)}, id_ {id} {}
 
         ~windows_lease() override {
           std::ignore = close();
@@ -300,8 +326,7 @@ namespace aurora::session_display {
           const auto outputs = state->inventory();
           if (!outputs) return false;
           return std::ranges::any_of(*outputs, [&](const auto &output) {
-            return output.entry.id == id_ && output.entry.ready &&
-              output.entry.width == mode.width && output.entry.height == mode.height;
+            return output.entry.id == id_ && output.entry.ready;
           });
         }
 
@@ -313,7 +338,6 @@ namespace aurora::session_display {
       private:
         std::shared_ptr<display_state> state;
         display_id id_;
-        display_mode mode;
       };
 
       std::optional<PathAndModeData> extend(const PathAndModeData &active, DISPLAYCONFIG_PATH_INFO path, display_mode mode) {
@@ -412,7 +436,8 @@ namespace aurora::session_display {
       const auto *path = state->standby(*active, *all);
       if (!path) return {};
       const auto key = state->identity(*path);
-      const auto config = extend(*active, *path, mode);
+      // The driver's chosen desktop refresh is independent of the encoder cadence.
+      const auto config = extend(*active, *path, {mode.width, mode.height, 0});
       if (!key || !config) return {};
       const auto id = state->allocate_id();
       if (!id) return {};
@@ -433,21 +458,12 @@ namespace aurora::session_display {
 
       auto verified = state->api->queryDisplayConfig(QueryType::Active);
       const auto *live = verified ? find_path(*verified, key->path) : nullptr;
-      if (live && state->identity(*live) == key && independent_extension(*verified, *live) &&
+      if (live && state->identity(*live) == key && independent_output(*verified, *live) &&
           !state->api->getDisplayName(*live).empty()) {
-        const auto &submitted = config->m_paths.back();
-        if (address(live->sourceInfo) == address(submitted.sourceInfo)) {
-          const auto *source = source_mode(*verified, *live);
-          const auto *requested = source_mode(*config, submitted);
-          const bool exact_size = source->width == mode.width && source->height == mode.height &&
-            same_point(source->position, requested->position);
-          // The protocol specifies whole Hz. Keep fractional Windows rates that round to it.
-          const bool matching_refresh = !mode.fps || std::abs(refresh_rate(*live) - mode.fps) < 0.5;
-          std::erase_if(verified->m_paths, [&](const auto &entry) { return address(entry.targetInfo) == key->path; });
-          if (exact_size && matching_refresh && same_configuration(*active, *verified)) {
-            failure = status::ok;
-            return std::make_unique<windows_lease>(state, id, mode);
-          }
+        const auto *source = source_mode(*verified, *live);
+        if (!win::isPrimary(*source) && source->width == mode.width && source->height == mode.height && retains_outputs(*active, *verified)) {
+          failure = status::ok;
+          return std::make_unique<windows_lease>(state, id);
         }
       }
       failure = state->close_locked(id) ? status::mode_unavailable : status::cleanup_unconfirmed;

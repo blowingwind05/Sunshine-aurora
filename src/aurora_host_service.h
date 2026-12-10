@@ -132,15 +132,15 @@ namespace aurora::host_service {
   }
 
   /**
-   * @brief Bound a continuous period without authorized video for one session.
-   * @param since Start of the current pause on the control thread.
-   * @param ready Whether a current-generation keyframe has been sent.
+   * @brief Bound the initial wait for authorized video.
+   * @param since Start of the wait on the control thread.
+   * @param started Whether this session has sent any authorized keyframe.
    * @param now Monotonic observation time.
-   * @return True after 30 seconds continuously without an authorized capture.
+   * @return True after 30 seconds without the first authorized frame.
    */
-  inline bool recovery_expired(std::optional<std::chrono::steady_clock::time_point> &since,
-                               bool ready, std::chrono::steady_clock::time_point now) {
-    if (ready) {
+  inline bool first_frame_expired(std::optional<std::chrono::steady_clock::time_point> &since,
+                                  bool started, std::chrono::steady_clock::time_point now) {
+    if (started) {
       since.reset();
       return false;
     }

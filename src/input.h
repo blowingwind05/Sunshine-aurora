@@ -44,6 +44,11 @@ namespace input {
   void enqueue_display_stop(const std::shared_ptr<input_t> &input, std::function<void()> on_stopped = {});
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  /** @brief Return to the ordinary pointer route after clearing an exact Windows capture target. */
+  void enqueue_display_reset(const std::shared_ptr<input_t> &input);
+#endif
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   /** @brief Accept a presentation barrier only when the ordered input worker has the new viewport. */
   bool windows_display_viewport_ready(const std::shared_ptr<input_t> &input, std::uint32_t id, std::uint32_t generation);
 #endif

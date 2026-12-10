@@ -176,9 +176,16 @@ TEST_F(InputGamepadSessionTest, DisplayBarrierSerializesPauseValidationAndResume
   EXPECT_FALSE(allowed(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5));
   EXPECT_FALSE(allowed(SS_HSCROLL_MAGIC));
   input::testing::set_pointer_positioned(session, true);
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+  // The fixture confirms presentation without publishing a matching Windows viewport.
+  EXPECT_FALSE(allowed(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5));
+  EXPECT_FALSE(allowed(SCROLL_MAGIC_GEN5));
+  EXPECT_FALSE(allowed(SS_HSCROLL_MAGIC));
+#else
   EXPECT_TRUE(allowed(MOUSE_BUTTON_DOWN_EVENT_MAGIC_GEN5));
   EXPECT_TRUE(allowed(SCROLL_MAGIC_GEN5));
   EXPECT_TRUE(allowed(SS_HSCROLL_MAGIC));
+#endif
   EXPECT_FALSE(allowed(SS_TOUCH_MAGIC));
   input::testing::set_pointer_positioned(session, false);
   EXPECT_TRUE(allowed(MOUSE_BUTTON_UP_EVENT_MAGIC_GEN5));
@@ -205,6 +212,55 @@ TEST_F(InputGamepadSessionTest, DisplayBarrierSerializesPauseValidationAndResume
   EXPECT_EQ(calls.size(), 5);
   EXPECT_FALSE(allowed(MOUSE_MOVE_ABS_MAGIC));
 }
+
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+/** @brief Retire the old pointer route and barrier before the next display transition. */
+TEST_F(InputGamepadSessionTest, DisplayResetRestoresOrdinaryPointerInput) {
+  auto session = input::alloc(std::make_shared<safe::mail_raw_t>(), "display-reset-fixture");
+  const auto next = [&] {
+    input::testing::process_next_input(session);
+  };
+  const auto allowed = [&] {
+    return input::testing::allows_pointer_packet(session, MOUSE_MOVE_ABS_MAGIC, false);
+  };
+  unsigned starts = 0;
+  unsigned acknowledgements = 0;
+  const auto start = [&] {
+    ++starts;
+    return true;
+  };
+  const auto acknowledge = [&](std::uint32_t, std::uint32_t) {
+    ++acknowledgements;
+    return true;
+  };
+  constexpr std::uint32_t generation = 3;
+  ASSERT_TRUE(input::enqueue_display_switch(session, generation, start, acknowledge));
+  next();
+  EXPECT_FALSE(allowed());
+  EXPECT_EQ(starts, 1);
+
+  input::enqueue_display_reset(session);
+  input::passthrough(session, display_barrier(generation, 1), true);
+  ASSERT_TRUE(input::enqueue_display_switch(session, generation, start, acknowledge));
+  next();
+  next();
+  next();
+  EXPECT_TRUE(allowed());
+  EXPECT_EQ(starts, 1);
+  EXPECT_EQ(acknowledgements, 0);
+
+  ASSERT_TRUE(input::enqueue_display_switch(session, generation + 1, start, acknowledge));
+  next();
+  EXPECT_FALSE(allowed());
+  EXPECT_EQ(starts, 2);
+
+  input::enqueue_display_stop(session);
+  input::enqueue_display_reset(session);
+  next();
+  next();
+  EXPECT_FALSE(allowed());
+}
+#endif
 
 TEST(InputPacketValidationTest, RejectsEveryBufferShorterThanTheHeader) {
   for (std::size_t actual_size = 0; actual_size < sizeof(NV_INPUT_HEADER); ++actual_size) {

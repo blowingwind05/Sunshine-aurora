@@ -42,6 +42,7 @@ extern "C" {
   #include "src/platform/macos/aurora_capture_target.h"
 #elif defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   #include "src/platform/windows/aurora_session_displays.h"
+  #include "src/platform/windows/display_wgc.h"
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
   #include "aurora_video_bitrate.h"
@@ -2091,8 +2092,8 @@ namespace video {
         artificial_reinit = false;
       }
 
-      // In service mode the control thread bounds recovery even if Winlogon
-      // temporarily offers no usable DDA output or a driver reports a hard error.
+      // Service capture can reopen after an unavailable desktop or a driver error.
+      // Established playback retains its existing control channel while it recovers.
       if (service && status == platf::capture_e::error) status = platf::capture_e::reinit;
       switch (status) {
         case platf::capture_e::reinit:
@@ -3833,7 +3834,8 @@ namespace video {
     };
     const auto open = [&](platf::mem_type_e type) -> std::shared_ptr<platf::display_t> {
       if (!current_desktop()) return {};
-      auto display = platf::display(type, *name, config);
+      auto display = service && display_device::aurora_screensaver_active() ?
+        platf::dxgi::open_service_wgc(type, *name, config, false) : platf::display(type, *name, config);
       if (!display || display->aurora_display_id != target ||
           was_hdr != (config.dynamicRange && display->is_hdr()) || !current_desktop()) return {};
       return display;

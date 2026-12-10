@@ -544,7 +544,7 @@ namespace stream {
     std::jthread videoThread;  ///< Video thread.
 
     std::atomic<std::uint64_t> service_video_generation = 0;  ///< Current desktop with a sent real IDR.
-    std::optional<std::chrono::steady_clock::time_point> service_pause_started;  ///< Recovery deadline tracked by the control worker.
+    std::optional<std::chrono::steady_clock::time_point> service_first_frame_wait;  ///< Initial frame deadline tracked by the control worker.
     std::chrono::steady_clock::time_point pingTimeout;  ///< Deadline for receiving the next client ping.
 
     safe::shared_t<broadcast_ctx_t>::ptr_t broadcast_ref;  ///< Shared broadcast context retained while the session is active.
@@ -1408,10 +1408,11 @@ namespace stream {
           auto session = *pos;
 
           if (aurora::host_service::active() && session->state.load(std::memory_order_acquire) == session::state_e::RUNNING) {
-            const auto generation = aurora::host_service::desktop_generation();
-            const bool ready = aurora::host_service::same_desktop(generation, session->service_video_generation.load(std::memory_order_acquire));
-            if (aurora::host_service::recovery_expired(session->service_pause_started, ready, now)) {
-              BOOST_LOG(warning) << "Aurora service desktop recovery timed out"sv;
+            // After playback starts, the control channel's liveness bounds the session.
+            // Sending media and injecting input still require the current desktop generation.
+            const bool started = session->service_video_generation.load(std::memory_order_acquire) != 0;
+            if (aurora::host_service::first_frame_expired(session->service_first_frame_wait, started, now)) {
+              BOOST_LOG(warning) << "Aurora service timed out waiting for its first authorized video frame"sv;
               session::stop(*session);
             }
           }
@@ -2422,12 +2423,21 @@ namespace stream {
       , std::shared_ptr<video::windows_display_encoding> prepared, std::uint64_t desktop_epoch
 #else
       , const std::shared_ptr<platf::display_t> &prepared
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      , const aurora_privacy::session_ptr &privacy, const aurora_privacy::capture_ptr &protected_capture
+  #endif
 #endif
     ) {
       if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) return false;
       const std::lock_guard lock {session.display_guard_mutex};
       if (state(session) != state_e::RUNNING) return false;
       auto &capture = session.display_control.capture;
+  #if defined(_WIN32)
+      // Display-off may have retired this request before its ordered input work ran.
+      if (capture.snapshot().pending != request) {
+        return true;
+      }
+  #endif
       if (request.mode.width) {
         capture.expire_queued_media();
         if (capture.snapshot().pending != request) return true;
@@ -2460,17 +2470,22 @@ namespace stream {
         // Publishing the new native revision wakes the old capture's reinit path.
         return true;
       }
-      if (!capture.begin(request)) return false;
       std::function<bool(std::uint32_t)> owns;
       if (lease) {
         owns = [lease](std::uint32_t id) { return lease->id() == id && lease->ready(); };
       }
-      if (session.display_guard) {
-        session.display_guard->disable_absolute_input();
-        if (!session.display_guard->switch_to(request.id, owns)) return false;
-      } else {
+      const auto select_target = [&] {
+        if (session.display_guard) return session.display_guard->switch_to(request.id, owns);
         session.display_guard = platf::aurora_select_capture_target(request.id, owns);
-        if (!session.display_guard) return false;
+        return static_cast<bool>(session.display_guard);
+      };
+      if (!capture.begin(request, [&] {
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+            if (privacy) return aurora_privacy::activate_capture(privacy, protected_capture, select_target);
+  #endif
+            return select_target();
+          })) {
+        return capture.reject_before_capture(request) || capture.snapshot().pending != request;
       }
 #endif
       mail::man->event<int>(mail::switch_display)->raise(0);
@@ -2535,6 +2550,10 @@ namespace stream {
       const auto &backend = displays::windows_backend();
 #else
       can_configure = session.display_switch_opt_in && video::aurora_macos_can_configure();
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+      const auto privacy = session.privacy;
+      if (privacy) can_configure = false;
+  #endif
       const auto &backend = displays::mac_backend();
 #endif
       auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode, can_configure);
@@ -2568,7 +2587,8 @@ namespace stream {
 #if defined(_WIN32)
         std::shared_ptr<video::windows_display_encoding> prepared;
         const auto target = std::ranges::find(reply.displays, pending->id, &displays::display::id);
-        if (configuring || (!lease && (target == reply.displays.end() || (!target->virtual_output && !target->owned_virtual)))) {
+        if (configuring || aurora_privacy_owned(session) || ::config::aurora_privacy_screensaver ||
+            (!lease && (target == reply.displays.end() || (!target->virtual_output && !target->owned_virtual)))) {
           auto config = video;
           const auto requested = configuring ? pending->mode : mode;
           config.width = requested.width;
@@ -2587,6 +2607,13 @@ namespace stream {
         };
 #else
         std::shared_ptr<platf::display_t> prepared;
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+        aurora_privacy::capture_ptr protected_capture;
+        if (privacy) {
+          protected_capture = aurora_privacy::prepare_capture(privacy, pending->id, mode.width, mode.height, mode.fps, false, 5s);
+          if (!protected_capture || session.display_control.capture.expired() || !authorized()) return reject_preflight();
+        }
+  #endif
         if (configuring) {
           auto config = video;
           config.width = pending->mode.width;
@@ -2603,8 +2630,16 @@ namespace stream {
           prepared = video::prepare_macos_media_encoding(owner, config, pending->id, pending->generation, owns);
           if (!prepared || session.display_control.capture.expired() || !authorized()) return reject_preflight();
         }
-        auto start = [&session, pending, lease, prepared = std::move(prepared)] {
-          if (!start_display_switch(session, *pending, lease, prepared)) stop(session);
+        auto start = [&session, pending, lease, prepared = std::move(prepared)
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+          , privacy, protected_capture = std::move(protected_capture)
+  #endif
+        ] {
+          if (!start_display_switch(session, *pending, lease, prepared
+  #ifdef AURORA_MACOS_PRIVACY_PREVIEW
+              , privacy, protected_capture
+  #endif
+              )) stop(session);
           return session.display_control.capture.snapshot().pending == pending;
         };
 #endif
@@ -2661,6 +2696,11 @@ namespace stream {
       return session.privacy && aurora_privacy::healthy(session.privacy);
     }
 
+    void aurora_mac_privacy_release(session_t &session) {
+      aurora_privacy::end(std::exchange(session.privacy, {}));
+      session.owns_privacy_curtain.store(false, std::memory_order_release);
+    }
+
     std::string_view aurora_mac_session_privacy(session_t &session, rtsp_stream::aurora_privacy_action action) {
       using action_t = rtsp_stream::aurora_privacy_action;
       const auto is_current = [&] {
@@ -2672,28 +2712,35 @@ namespace stream {
       }
 
       if (session.privacy) {
-        if (!aurora_privacy::capture_ready(session.privacy)) return "unavailable";
-        if (action != action_t::off) return "on";
-        if (!aurora_privacy::request_release(session.privacy) ||
-            !aurora_privacy::wait_released(session.privacy, 1500ms) || !is_current()) {
-          stop(session);
-          return "unavailable";
+        const auto privacy = session.privacy;
+        const bool healthy = aurora_mac_privacy_healthy(session);
+        if (healthy && action != action_t::off) {
+          return aurora_privacy::capture_ready(privacy) ? "on" : "unavailable";
         }
-        session.privacy.reset();
-        session.owns_privacy_curtain.store(false, std::memory_order_release);
-        return "off";
+        aurora_mac_privacy_release(session);
+        const bool released = aurora_privacy::wait_released(privacy, 1500ms);
+        if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) {
+          stop(session);
+        }
+        return released && is_current() ? "off" : "unavailable";
       }
 
       const auto &monitor = session.config.monitor;
-      if (aurora_display_exclusive(session) || monitor.dynamicRange || monitor.chromaSamplingType ||
-          !video::aurora_uses_videotoolbox() || !aurora_privacy::supported(config::video.output_name)) {
+      const auto display = session.display_control.capture.snapshot();
+      const auto output = display.active ? std::to_string(display.active) : config::video.output_name;
+      if (display.pending) return "unavailable";
+      if (monitor.dynamicRange || monitor.chromaSamplingType ||
+          !video::aurora_uses_videotoolbox() || !aurora_privacy::supported(output)) {
         return action == action_t::status ? "unsupported" : "off";
       }
       if (action != action_t::on) return "off";
 
+      const auto mode = display.video_mode.width ? display.video_mode : aurora::session_display::display_mode {
+        static_cast<unsigned>(monitor.width), static_cast<unsigned>(monitor.height), static_cast<unsigned>(monitor.framerate)
+      };
       session.owns_privacy_curtain.store(true, std::memory_order_release);
-      session.privacy = aurora_privacy::begin(config::video.output_name, monitor.width, monitor.height,
-        monitor.framerate, !monitor.aurora_client_cursor, 5s);
+      session.privacy = aurora_privacy::begin(output, mode.width, mode.height, mode.fps,
+        !monitor.aurora_client_cursor && !session.display_guard, 5s);
       if (!session.privacy) {
         session.owns_privacy_curtain.store(false, std::memory_order_release);
         return is_current() ? "off" : "unavailable";
@@ -2705,9 +2752,12 @@ namespace stream {
         if (aurora_privacy::capture_ready(session.privacy) && is_current()) return "on";
         std::this_thread::sleep_for(20ms);
       }
-      // Once armed, a failed transition must stop the stream before removing the curtain.
-      stop(session);
-      return "unavailable";
+      BOOST_LOG(warning) << "Aurora macOS privacy capture did not become ready; releasing the curtain";
+      aurora_mac_privacy_release(session);
+      if (!nvhttp::aurora_session_display_client_authorized(session.client_cert)) {
+        stop(session);
+      }
+      return is_current() ? "off" : "unavailable";
     }
 #endif
 
@@ -2770,20 +2820,49 @@ namespace stream {
 
     bool aurora_displays_close(session_t &session) {
       if (aurora_displays_owned(session)) return aurora_displays_closed(session);
+      if (session.display_control.owns_virtual_displays()) {
+        BOOST_LOG(info) << "Aurora display-off is unavailable while the session owns virtual displays";
+        return false;
+      }
+      auto &capture = session.display_control.capture;
+      bool cleared_override = false;
+      {
+        const std::lock_guard lock {session.display_guard_mutex};
+        if (state(session) != state_e::RUNNING) {
+          return false;
+        }
+        if (capture.owns_override()) {
+          if (session.owns_windows_capture && !video::activate_windows_display_encoding(0, {})) {
+            return false;
+          }
+          session.owns_windows_capture = false;
+          capture.clear_capture_override();
+          input::enqueue_display_reset(session.input);
+          cleared_override = true;
+        }
+      }
+      const auto mode = capture.media_settings(false).first;
       const auto &monitor = session.config.monitor;
-      session.privacy_display = display_device::aurora_close_local_displays(monitor.width, monitor.height);
-      if (session.privacy_display.empty()) return false;
+      session.privacy_display = display_device::aurora_close_local_displays(
+        mode.width ? static_cast<int>(mode.width) : monitor.width,
+        mode.height ? static_cast<int>(mode.height) : monitor.height
+      );
       // Capture re-enumerates first; the only active display is the selected virtual output.
-      mail::man->event<int>(mail::switch_display)->raise(0);
-      return true;
+      if (cleared_override || aurora_displays_owned(session)) {
+        mail::man->event<int>(mail::switch_display)->raise(0);
+      }
+      return aurora_displays_owned(session);
     }
 
-    bool aurora_displays_restore(session_t &session) {
+    bool aurora_displays_restore(session_t &session, bool coverage_lost) {
       if (!aurora_displays_owned(session)) return true;
-      if (!display_device::aurora_restore_local_displays()) return false;
+      const bool restored = display_device::aurora_restore_local_displays();
+      if (!restored && !coverage_lost) {
+        return false;
+      }
       session.privacy_display.clear();
       mail::man->event<int>(mail::switch_display)->raise(0);
-      return true;
+      return restored;
     }
 #endif
 
@@ -2836,9 +2915,7 @@ namespace stream {
       BOOST_LOG(debug) << "Waiting for video to end..."sv;
       session.videoThread.join();
 #ifdef AURORA_MACOS_PRIVACY_PREVIEW
-      aurora_privacy::end(session.privacy);
-      session.privacy.reset();
-      session.owns_privacy_curtain.store(false, std::memory_order_release);
+      aurora_mac_privacy_release(session);
 #endif
       BOOST_LOG(debug) << "Waiting for audio to end..."sv;
       session.audioThread.join();
@@ -3021,7 +3098,7 @@ namespace stream {
 #if defined(__APPLE__) && defined(AURORA_SUNSHINE_HOST)
       constexpr auto encryption = SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2;
       if (launch_session.rtsp_cipher && !session->client_cert.empty() &&
-          (config.encryptionFlagsEnabled & encryption) == encryption && !::config::aurora_privacy_screensaver) {
+          (config.encryptionFlagsEnabled & encryption) == encryption) {
         session->display_control.capture.enable();
         session->display_switch_opt_in = launch_session.aurora_display_switch && config.controlProtocolType == 13 &&
           config.monitor.width > 0 && config.monitor.height > 0 && !config.monitor.dynamicRange &&
@@ -3035,11 +3112,10 @@ namespace stream {
       constexpr auto display_encryption = SS_ENC_VIDEO | SS_ENC_AUDIO | SS_ENC_CONTROL_V2;
       if (session->encrypted_rtsp && !session->client_cert.empty() &&
           (config.encryptionFlagsEnabled & display_encryption) == display_encryption &&
-          !::config::aurora_display_exclusive && !::config::aurora_privacy_screensaver) {
+          !::config::aurora_display_exclusive) {
         session->display_control.capture.enable();
         session->display_switch_opt_in = launch_session.aurora_display_switch && config.controlProtocolType == 13 &&
-          config.monitor.width > 0 && config.monitor.height > 0 && !config.monitor.dynamicRange &&
-          !config.monitor.chromaSamplingType;
+          config.monitor.width > 0 && config.monitor.height > 0;
       }
       if (session->encrypted_rtsp && !session->client_cert.empty() && config.live_bitrate) {
         if (auto token = new_video_bitrate_token(); !token.empty()) {

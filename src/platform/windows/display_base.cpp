@@ -1091,8 +1091,7 @@ namespace platf {
     const bool service = aurora::host_service::active();
     if (service) {
       if (auto capture = dxgi::open_service_wgc(hwdevice_type, display_name, config)) return capture;
-      // Locked/denied desktops cannot carry an ordinary-desktop curtain proof.
-      // An ordinary DDA fallback also waits for any service curtain to close.
+      // Close any service curtain before falling back to desktop duplication.
       display_device::aurora_release_service_curtain();
     }
     const bool wgc_only = !service && display_device::aurora_wgc_capture_selected();

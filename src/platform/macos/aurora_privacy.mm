@@ -4,6 +4,7 @@
  */
 #include "aurora_privacy.h"
 #include "aurora_privacy_artwork.h"
+#include "aurora_virtual_monitor.h"
 #include "sc_capture.h"
 
 #import <AppKit/AppKit.h>
@@ -11,12 +12,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <future>
 #include <libproc.h>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <unistd.h>
 
 #include "aurora_privacy_coverage.h"
@@ -27,24 +30,30 @@
 namespace aurora_privacy {
   using namespace std::chrono_literals;
 
+  struct capture_t {
+    std::atomic<bool> captured {false};
+    CGDirectDisplayID display {};
+    SCCapture *stream {};
+    CMSampleBufferRef first_frame {};
+
+    ~capture_t() {
+      [stream stop];
+      if (first_frame) CFRelease(first_frame);
+    }
+  };
+
   struct session_t {
     coverage::capture_lifetime lifetime;
     std::atomic<bool> armed {false};
-    std::atomic<bool> captured {false};
     std::atomic<bool> cleanup_started {false};
-    std::promise<bool> removed;
-    std::shared_future<bool> removal = removed.get_future().share();
+    std::atomic<uint64_t> topology_revision {};
+    std::atomic<uint64_t> confirmed_topology {};
+    std::promise<void> removed;  ///< Signaled after AppKit closes the curtain.
+    std::shared_future<void> removal = removed.get_future().share();
     uint64_t generation {};
-    CGDirectDisplayID display {};
-    CGWindowID window {};
-    SCCapture *capture {};
-    CMSampleBufferRef first_frame {};
-
-    ~session_t() {
-      if (first_frame) {
-        CFRelease(first_frame);
-      }
-    }
+    std::vector<CGWindowID> window_ids;
+    std::mutex capture_mutex;
+    capture_ptr capture;
   };
 
   namespace {
@@ -53,57 +62,104 @@ namespace aurora_privacy {
     uint64_t next_generation {};
 
     // Read and mutate these only on the AppKit main thread.
-    NSWindow *curtain;
-    NSView *curtain_artwork;
+    struct curtain_window {
+      CGDirectDisplayID display;
+      NSWindow *window;
+      NSView *artwork = nil;
+    };
+    std::vector<curtain_window> curtains;
     std::weak_ptr<session_t> curtain_session;
     uint64_t curtain_generation {};
     bool observing_display_changes = false;
 
-    void display_reconfigured(CGDirectDisplayID, CGDisplayChangeSummaryFlags, void *) {
-      std::lock_guard lock {session_mutex};
-      if (auto session = reserved_session.lock()) {
-        session->lifetime.invalidate();
+    bool confirm_curtain(const session_ptr &session);
+
+    void recheck_display_coverage(bool configuration_complete = true) {
+      session_ptr session;
+      {
+        std::lock_guard lock {session_mutex};
+        session = reserved_session.lock();
       }
+      if (!session || !session->armed || !session->lifetime.valid()) return;
+      const auto revision = session->topology_revision.fetch_add(1) + 1;
+      if (!configuration_complete) return;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if (revision != session->topology_revision || !session->lifetime.valid()) return;
+        if (confirm_curtain(session)) session->confirmed_topology = revision;
+        else session->lifetime.invalidate();
+      });
     }
 
-    bool has_single_builtin_display(CGDirectDisplayID display) {
-      CGDirectDisplayID displays[2] {};
+    void display_reconfigured(CGDirectDisplayID, CGDisplayChangeSummaryFlags flags, void *) {
+      recheck_display_coverage(!(flags & kCGDisplayBeginConfigurationFlag));
+    }
+
+    CGDirectDisplayID capture_display(std::string_view configured) {
+      auto display = CGMainDisplayID();
+      if (!configured.empty()) {
+        const auto end = configured.data() + configured.size();
+        const auto result = std::from_chars(configured.data(), end, display);
+        if (result.ec != std::errc {} || result.ptr != end) return kCGNullDirectDisplay;
+      }
+      return display && CGDisplayIsActive(display) && !CGDisplayIsAsleep(display) && !CGDisplayIsInMirrorSet(display) ?
+        display : kCGNullDirectDisplay;
+    }
+
+    CGDirectDisplayID screen_id(NSScreen *screen) {
+      return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    }
+
+    NSArray<NSScreen *> *coverable_screens() {
+      const auto owned_virtual = [](CGDirectDisplayID id) {
+        return CGDisplayVendorNumber(id) == 0x4155 && CGDisplayModelNumber(id) == 0xA701 &&
+          display_device::aurora_virtual_monitor_t::owns_capture_id(id);
+      };
+      NSArray<NSScreen *> *screens = NSScreen.screens;
+      CGDirectDisplayID active[64] {};
       uint32_t count {};
-      return display != kCGNullDirectDisplay &&
-             CGGetOnlineDisplayList(2, displays, &count) == kCGErrorSuccess && count == 1 &&
-             displays[0] == display && CGDisplayIsBuiltin(display) && CGDisplayIsActive(display) &&
-             !CGDisplayIsAsleep(display) && !CGDisplayIsInMirrorSet(display);
+      if (CGGetActiveDisplayList(64, active, &count) != kCGErrorSuccess || count >= 64) return nil;
+      NSMutableArray<NSScreen *> *physical = [NSMutableArray array];
+      for (NSScreen *screen in screens) {
+        const auto id = screen_id(screen);
+        if (owned_virtual(id)) continue;
+        if (!id || std::find(active, active + count, id) == active + count ||
+            CGDisplayIsInMirrorSet(id) || NSIsEmptyRect(screen.frame)) return nil;
+        [physical addObject:screen];
+      }
+      const auto expected = std::count_if(active, active + count, [&](auto id) { return !owned_virtual(id); });
+      return physical.count && physical.count == static_cast<NSUInteger>(expected) ? physical : nil;
     }
 
     /** @brief Recheck the identity, opacity, layer and bounds of the existing AppKit window. */
     bool curtain_matches(const session_ptr &session) {
-      if (!session->lifetime.valid() || curtain_generation != session->generation || !curtain.isVisible || !curtain.isOpaque ||
-          curtain.alphaValue != 1 || curtain.windowNumber != session->window ||
-          curtain.level != CGWindowLevelForKey(kCGMaximumWindowLevelKey) || !has_single_builtin_display(session->display)) {
-        return false;
+      NSArray<NSScreen *> *screens = coverable_screens();
+      if (!session->lifetime.valid() || curtain_generation != session->generation ||
+          !screens || screens.count != curtains.size()) return false;
+      for (NSScreen *screen in screens) {
+        const auto id = screen_id(screen);
+        const auto cover = std::ranges::find(curtains, id, &curtain_window::display);
+        if (cover == curtains.end()) return false;
+        NSWindow *window = cover->window;
+        if (!window.isVisible || !window.isOpaque || window.alphaValue != 1 ||
+            window.level != CGWindowLevelForKey(kCGMaximumWindowLevelKey) || !NSContainsRect(window.frame, screen.frame) ||
+            std::ranges::find(session->window_ids, static_cast<CGWindowID>(window.windowNumber)) == session->window_ids.end()) return false;
       }
-      NSArray<NSScreen *> *screens = NSScreen.screens;
-      NSScreen *screen = screens.firstObject;
-      return screens.count == 1 && [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == session->display &&
-             NSEqualRects(curtain.frame, screen.frame);
+      return true;
     }
 
-    /** @brief Verify the current curtain and any intersecting windows in front of it. */
+    /** @brief Verify each curtain against a shared WindowServer snapshot. */
     coverage::result inspect_curtain(const session_ptr &session) {
-      if (!curtain_matches(session)) {
-        BOOST_LOG(debug) << "Aurora privacy curtain AppKit state changed: valid=" << session->lifetime.valid()
-                         << ", visible=" << static_cast<bool>(curtain.isVisible) << ", opaque=" << static_cast<bool>(curtain.isOpaque)
-                         << ", alpha=" << curtain.alphaValue << ", level=" << curtain.level
-                         << ", window=" << curtain.windowNumber << ", generation=" << curtain_generation;
-        return coverage::result::unconfirmed;
-      }
+      if (!curtain_matches(session)) return coverage::result::unconfirmed;
 
       const auto options = static_cast<CGWindowListOption>(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements);
       NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(options, kCGNullWindowID));
-      const auto bounds = CGDisplayBounds(session->display);
-      const coverage::rect_t display {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height};
       const auto level = CGWindowLevelForKey(kCGMaximumWindowLevelKey);
+      const auto display_bounds = [](CGDirectDisplayID display) {
+        const auto bounds = CGDisplayBounds(display);
+        return coverage::rect_t {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height};
+      };
       std::vector<coverage::window_t> observed;
+      auto remaining_ids = session->window_ids;
       for (NSDictionary *info in windows) {
         NSNumber *id_value = info[(__bridge NSString *) kCGWindowNumber];
         NSNumber *pid = info[(__bridge NSString *) kCGWindowOwnerPID];
@@ -113,18 +169,17 @@ namespace aurora_privacy {
         CGRect bounds {};
         if (!id_value || !pid || !layer || !alpha || !rect ||
             !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef) rect, &bounds)) {
-          BOOST_LOG(debug) << "Aurora privacy couldn't read WindowServer metadata ahead of the curtain";
           return coverage::result::unconfirmed;
         }
-        observed.push_back({
+        auto &candidate = observed.emplace_back(coverage::window_t {
           id_value.unsignedIntValue, pid.longLongValue, layer.longLongValue, alpha.doubleValue,
           {bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height}
         });
-        if (observed.back().id == session->window) {
-          break;
-        }
-        auto &candidate = observed.back();
-        if (coverage::recording_indicator_geometry(candidate, display, level)) {
+        std::erase(remaining_ids, candidate.id);
+        if (remaining_ids.empty()) break;
+        if (std::ranges::any_of(curtains, [&](const auto &cover) {
+          return coverage::top_status_window(candidate, display_bounds(cover.display));
+        })) {
           char path[PROC_PIDPATHINFO_MAXSIZE] {};
           if (proc_pidpath(pid.intValue, path, sizeof(path)) > 0) {
             candidate.owned_by_window_server = std::string_view(path) ==
@@ -132,27 +187,16 @@ namespace aurora_privacy {
           }
         }
       }
-      const auto result = coverage::inspect(observed, session->window, getpid(), level, display);
-      if (result != coverage::result::covered) {
-        if (observed.empty() || observed.back().id != session->window) {
-          BOOST_LOG(debug) << "Aurora privacy curtain absent from the on-screen window snapshot";
-        } else {
-          const auto &own = observed.back();
-          BOOST_LOG(debug) << "Aurora privacy curtain metadata: pid=" << own.owner_pid << ", layer=" << own.layer
-                           << ", alpha=" << own.alpha << ", bounds=" << own.bounds.x << ',' << own.bounds.y << ','
-                           << own.bounds.width << ',' << own.bounds.height;
-          for (const auto &window : observed) {
-            if (window.id == session->window) break;
-            if (window.alpha > 0 && coverage::overlaps(window.bounds, display) &&
-                !(window.owned_by_window_server && coverage::recording_indicator_geometry(window, display, level))) {
-              BOOST_LOG(debug) << "Aurora privacy overlapping window: pid=" << window.owner_pid << ", layer=" << window.layer
-                               << ", alpha=" << window.alpha << ", bounds=" << window.bounds.x << ',' << window.bounds.y
-                               << ',' << window.bounds.width << ',' << window.bounds.height;
-            }
-          }
-        }
+      if (!remaining_ids.empty()) return coverage::result::unconfirmed;
+
+      auto all = coverage::result::covered;
+      for (const auto &cover : curtains) {
+        const auto result = coverage::inspect(observed, static_cast<CGWindowID>(cover.window.windowNumber),
+          getpid(), level, display_bounds(cover.display));
+        if (result == coverage::result::unconfirmed) return result;
+        if (result == coverage::result::same_layer_overlap) all = result;
       }
-      return result;
+      return all;
     }
 
     /** @brief Confirm initial coverage, reordering the same window once on a known same-layer conflict. */
@@ -163,8 +207,7 @@ namespace aurora_privacy {
           [&] { return inspect_curtain(session); },
           [&] {
             if (session->lifetime.valid()) {
-              BOOST_LOG(debug) << "Aurora privacy reordering the same curtain window " << session->window;
-              [curtain orderFrontRegardless];
+              for (const auto &cover : curtains) [cover.window orderFrontRegardless];
             }
           }
         );
@@ -181,29 +224,16 @@ namespace aurora_privacy {
       }
     }
 
-    /** @brief Close the owning curtain; the release worker verifies it is off screen. */
+    /** @brief Order out and close the owning curtain on the AppKit thread. */
     void remove_curtain(uint64_t generation) {
       if (curtain_generation == generation) {
-        [curtain orderOut:nil];
-        [curtain close];
-        curtain = nil;
-        curtain_artwork = nil;
+        for (const auto &cover : curtains) {
+          [cover.window orderOut:nil];
+          [cover.window close];
+        }
+        curtains.clear();
         curtain_session.reset();
         curtain_generation = 0;
-      }
-    }
-
-    /** @brief Check that the removed window is absent from the on-screen WindowServer snapshot. */
-    bool curtain_is_gone(CGWindowID window) {
-      if (!window) return true;
-      @autoreleasepool {
-        NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
-        if (!windows) return false;
-        for (NSDictionary *info in windows) {
-          NSNumber *number = info[(__bridge NSString *) kCGWindowNumber];
-          if (!number || number.unsignedIntValue == window) return false;
-        }
-        return true;
       }
     }
 
@@ -224,20 +254,13 @@ namespace aurora_privacy {
           }
           dispatch_async(dispatch_get_main_queue(), ^{
             if (const auto session = curtain_session.lock();
-                curtain_generation == generation && session && session->lifetime.valid() && curtain.isVisible) {
-              NSView *content = curtain.contentView;
-              if (image) {
-                NSView *replacement = create_artwork_view(content.bounds, image);
-                if (curtain_artwork) {
-                  [content replaceSubview:curtain_artwork with:replacement];
-                } else {
-                  [content addSubview:replacement];
-                }
-                curtain_artwork = replacement;
-              } else {
-                [curtain_artwork removeFromSuperview];
-                curtain_artwork = nil;
-                [content setNeedsDisplay:YES];
+                curtain_generation == generation && session && session->lifetime.valid()) {
+              for (auto &cover : curtains) {
+                NSView *content = cover.window.contentView;
+                [cover.artwork removeFromSuperview];
+                cover.artwork = image ? create_artwork_view(content.bounds, image) : nil;
+                if (cover.artwork) [content addSubview:cover.artwork];
+                else [content setNeedsDisplay:YES];
               }
             }
             if (image) CGImageRelease(image);
@@ -247,46 +270,50 @@ namespace aurora_privacy {
     }
 
     bool show_curtain(const session_ptr &session, const std::string &configured_display) {
-      if (!session->lifetime.valid() || curtain || !observing_display_changes || !CGPreflightScreenCaptureAccess()) {
+      if (!session->lifetime.valid() || !curtains.empty() || !observing_display_changes || !CGPreflightScreenCaptureAccess()) {
         return false;
       }
-      NSArray<NSScreen *> *screens = NSScreen.screens;
-      const auto display = CGMainDisplayID();
-      if (screens.count != 1 || !has_single_builtin_display(display) ||
-          (!configured_display.empty() && configured_display != std::to_string(display))) {
-        return false;
-      }
+      NSArray<NSScreen *> *screens = coverable_screens();
+      const auto display = capture_display(configured_display);
+      if (!screens || !display) return false;
 
-      NSScreen *screen = screens.firstObject;
-      if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != display ||
-          NSIsEmptyRect(screen.frame)) {
-        return false;
-      }
+      std::vector<curtain_window> pending;
+      std::vector<CGWindowID> window_ids;
+      pending.reserve(screens.count);
+      window_ids.reserve(screens.count);
+      auto close_pending = util::fail_guard([&] {
+        for (const auto &cover : pending) {
+          [cover.window orderOut:nil];
+          [cover.window close];
+        }
+      });
+      for (NSScreen *screen in screens) {
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:screen.frame
+                                                     styleMask:NSWindowStyleMaskBorderless
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+        pending.push_back({screen_id(screen), window});
+        window.releasedWhenClosed = NO;
+        window.opaque = YES;
+        window.backgroundColor = NSColor.blackColor;
+        window.hasShadow = NO;
+        window.ignoresMouseEvents = YES;
+        window.hidesOnDeactivate = NO;
+        window.level = CGWindowLevelForKey(kCGMaximumWindowLevelKey);
+        window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                    NSWindowCollectionBehaviorStationary |
+                                    NSWindowCollectionBehaviorIgnoresCycle;
+        [window orderFrontRegardless];
 
-      NSWindow *window = [[NSWindow alloc] initWithContentRect:screen.frame
-                                                   styleMask:NSWindowStyleMaskBorderless
-                                                     backing:NSBackingStoreBuffered
-                                                       defer:NO];
-      window.releasedWhenClosed = NO;
-      window.opaque = YES;
-      window.backgroundColor = NSColor.blackColor;
-      window.hasShadow = NO;
-      window.ignoresMouseEvents = YES;
-      window.hidesOnDeactivate = NO;
-      window.level = CGWindowLevelForKey(kCGMaximumWindowLevelKey);
-      window.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
-                                  NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                  NSWindowCollectionBehaviorStationary |
-                                  NSWindowCollectionBehaviorIgnoresCycle;
-      [window orderFrontRegardless];
-
-      if (!session->lifetime.valid() || !window.isVisible || window.windowNumber <= 0 || !NSEqualRects(window.frame, screen.frame)) {
-        [window orderOut:nil];
-        return false;
+        if (!session->lifetime.valid() || !window.isVisible || window.windowNumber <= 0 || !NSContainsRect(window.frame, screen.frame)) {
+          return false;
+        }
+        window_ids.push_back(static_cast<CGWindowID>(window.windowNumber));
       }
-      session->display = display;
-      session->window = static_cast<CGWindowID>(window.windowNumber);
-      curtain = window;
+      close_pending.disable();
+      session->window_ids = std::move(window_ids);
+      curtains = std::move(pending);
       curtain_generation = session->generation;
       curtain_session = session;
       load_curtain_artwork(session->generation);
@@ -328,7 +355,7 @@ namespace aurora_privacy {
     }
 
     /** @brief Select the capture display and exclude the curtain later verified by WindowServer. */
-    SCContentFilter *create_filter(const session_ptr &session, coverage::clock::time_point deadline) {
+    SCContentFilter *create_filter(const session_ptr &session, CGDirectDisplayID id, coverage::clock::time_point deadline) {
       if (remaining(deadline, 3s) == 0ns) return nil;
       dispatch_semaphore_t ready = dispatch_semaphore_create(0);
       __block SCShareableContent *shareable;
@@ -347,7 +374,7 @@ namespace aurora_privacy {
 
       SCDisplay *display = nil;
       for (SCDisplay *candidate in shareable.displays) {
-        if (candidate.displayID == session->display) {
+        if (candidate.displayID == id) {
           display = candidate;
           break;
         }
@@ -357,10 +384,14 @@ namespace aurora_privacy {
       }
       // The window ID selects the SCK exclusion. WindowServer independently checks its
       // process, bounds, layer and coverage before capture and while the curtain is active.
+      NSMutableArray<SCWindow *> *excluded = [[NSMutableArray alloc] init];
       for (SCWindow *window in shareable.windows) {
-        if (window.windowID == session->window) {
-          return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[window]];
+        if (std::ranges::find(session->window_ids, window.windowID) != session->window_ids.end()) {
+          [excluded addObject:window];
         }
+      }
+      if (excluded.count == session->window_ids.size()) {
+        return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:excluded];
       }
       // Some catalogs omit the individual curtain but still list its owning host.
       for (SCRunningApplication *application in shareable.applications) {
@@ -381,12 +412,14 @@ namespace aurora_privacy {
       NSNotificationCenter *workspace_notifications = NSWorkspace.sharedWorkspace.notificationCenter;
       auto invalidate = ^(NSNotification *) { invalidate_curtain(); };
       auto display_observer = [app_notifications addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                                                            object:nil queue:NSOperationQueue.mainQueue usingBlock:invalidate];
+                                                            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) {
+        recheck_display_coverage();
+      }];
       auto space_observer = [workspace_notifications addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification
                                                                 object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) {
         if (const auto session = curtain_session.lock(); session && session->lifetime.valid() &&
-            curtain_generation == session->generation && curtain.windowNumber == session->window) {
-          [curtain orderFrontRegardless];
+            curtain_generation == session->generation) {
+          for (const auto &cover : curtains) [cover.window orderFrontRegardless];
         }
       }];
       auto session_observer = [workspace_notifications addObserverForName:NSWorkspaceSessionDidResignActiveNotification
@@ -422,9 +455,44 @@ namespace aurora_privacy {
   }
 
   bool supported(std::string_view selected_display) {
-    const auto display = CGMainDisplayID();
-    return CGPreflightScreenCaptureAccess() && has_single_builtin_display(display) &&
-           (selected_display.empty() || selected_display == std::to_string(display));
+    return CGPreflightScreenCaptureAccess() && capture_display(selected_display);
+  }
+
+  capture_ptr prepare_capture(const session_ptr &session, CGDirectDisplayID display, int width, int height, int fps,
+                              bool show_cursor, std::chrono::milliseconds timeout) {
+    @autoreleasepool {
+      if (!session || !session->lifetime.valid() || !display || width <= 0 || height <= 0 ||
+          width % 2 || height % 2 || fps <= 0 || fps > INT32_MAX / 10 || timeout <= 0ms) return {};
+      const auto deadline = coverage::clock::now() + timeout;
+      auto filter = create_filter(session, display, deadline);
+      if (!filter && session->lifetime.valid() && remaining(deadline, 50ms) == 50ms) {
+        std::this_thread::sleep_for(50ms);
+        filter = create_filter(session, display, deadline);
+      }
+      if (!filter || !wait_for_initial_coverage(session, deadline)) return {};
+
+      auto capture = std::make_shared<capture_t>();
+      capture->display = display;
+      capture->stream = [[SCCapture alloc] initWithFilter:filter width:width height:height frameRate:fps
+                                                 pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange showsCursor:show_cursor];
+      if (![capture->stream startWithin:remaining(deadline, 3s).count()]) return {};
+      capture->first_frame = [capture->stream copyLatestSampleBufferWaiting:remaining(deadline, 1s).count()];
+      const auto image = capture->first_frame ? CMSampleBufferGetImageBuffer(capture->first_frame) : nullptr;
+      if (coverage::clock::now() >= deadline || !image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
+          CVPixelBufferGetHeight(image) != static_cast<size_t>(height) ||
+          CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+          !wait_for_initial_coverage(session, deadline) || [capture->stream failed]) return {};
+      return capture;
+    }
+  }
+
+  bool activate_capture(const session_ptr &session, const capture_ptr &capture, const std::function<bool()> &commit_target) {
+    if (!session || !capture) return false;
+    const std::lock_guard lock {session->capture_mutex};
+    if (!session->lifetime.valid() || session->topology_revision != session->confirmed_topology.load() ||
+        [capture->stream failed] || (commit_target && !commit_target())) return false;
+    session->capture = capture;
+    return true;
   }
 
   session_ptr begin(std::string_view selected_display, int width, int height, int fps,
@@ -457,42 +525,10 @@ namespace aurora_privacy {
         return {};
       }
 
-      SCContentFilter *filter = create_filter(session, deadline);
-      if (!filter && session->lifetime.valid() && remaining(deadline, 50ms) == 50ms) {
-        std::this_thread::sleep_for(50ms);
-        filter = create_filter(session, deadline);
-      }
-      if (!filter || !session->lifetime.valid()) {
-        BOOST_LOG(warning) << "Aurora privacy could not select a ScreenCaptureKit filter for its display and curtain";
-        return {};
-      }
-
-      // The excluded ID must also be the opaque, unobstructed curtain seen by WindowServer.
-      if (!wait_for_initial_coverage(session, deadline)) {
-        BOOST_LOG(warning) << "Aurora privacy could not verify the excluded curtain within its activation budget";
-        return {};
-      }
-      BOOST_LOG(debug) << "Aurora privacy verified excluded curtain window " << session->window;
-
-      session->capture = [[SCCapture alloc] initWithFilter:filter width:width height:height frameRate:fps
-                                               pixelFormat:kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange showsCursor:show_cursor];
-      if (![session->capture startWithin:remaining(deadline, 3s).count()]) {
-        BOOST_LOG(warning) << "Aurora privacy could not start the filtered capture";
-        return {};
-      }
-      session->first_frame = [session->capture copyLatestSampleBufferWaiting:remaining(deadline, 1s).count()];
-      const auto image = session->first_frame ? CMSampleBufferGetImageBuffer(session->first_frame) : nullptr;
-      if (coverage::clock::now() >= deadline || !image || CVPixelBufferGetWidth(image) != static_cast<size_t>(width) ||
-          CVPixelBufferGetHeight(image) != static_cast<size_t>(height) ||
-          CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-        BOOST_LOG(warning) << "Aurora privacy could not confirm a filtered frame at the negotiated format";
-        return {};
-      }
-
-      // Starting ScreenCaptureKit can briefly change WindowServer's window list.
-      // Check again before publishing a session or delivering any protected frames.
-      if (!wait_for_initial_coverage(session, deadline) || !healthy(session)) {
-        BOOST_LOG(warning) << "Aurora privacy could not confirm the curtain after filtered capture started";
+      const auto capture = prepare_capture(session, capture_display(selected_display), width, height, fps, show_cursor,
+        std::chrono::duration_cast<std::chrono::milliseconds>(remaining(deadline, timeout)));
+      if (!activate_capture(session, capture)) {
+        BOOST_LOG(warning) << "Aurora privacy could not verify the curtain and a filtered frame";
         return {};
       }
 
@@ -507,41 +543,21 @@ namespace aurora_privacy {
       return;
     }
     session->lifetime.invalidate();
-    [session->capture stop];
+    if (const auto capture = current_capture(session)) [capture->stream stop];
     const auto owned = session;
     dispatch_async(dispatch_get_main_queue(), ^{
       remove_curtain(owned->generation);
-      const auto window = owned->window;
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        const auto deadline = coverage::clock::now() + 750ms;
-        auto removed = curtain_is_gone(window);
-        while (!removed && coverage::clock::now() < deadline) {
-          std::this_thread::sleep_for(10ms);
-          removed = curtain_is_gone(window);
-        }
-        if (removed) {
-          std::lock_guard lock {session_mutex};
-          if (reserved_session.lock() == owned) {
-            reserved_session.reset();
-          }
-          owned->armed = false;
-        } else {
-          BOOST_LOG(warning) << "Aurora privacy could not confirm that the curtain was removed";
-        }
-        owned->removed.set_value(removed);
-      });
+      const std::lock_guard lock {session_mutex};
+      if (reserved_session.lock() == owned) {
+        reserved_session.reset();
+      }
+      owned->armed = false;
+      owned->removed.set_value();
     });
   }
 
-  bool request_release(const session_ptr &session) {
-    if (!healthy(session) || !session->lifetime.request_release()) return false;
-    end(session);
-    return true;
-  }
-
   bool wait_released(const session_ptr &session, std::chrono::milliseconds timeout) {
-    return session && session->lifetime.release_requested() &&
-           session->removal.wait_for(timeout) == std::future_status::ready && session->removal.get();
+    return session && session->removal.wait_for(timeout) == std::future_status::ready;
   }
 
   bool refresh_artwork(bool reset) {
@@ -561,31 +577,39 @@ namespace aurora_privacy {
     if (!session || !session->lifetime.valid()) {
       return false;
     }
-    if ([session->capture failed]) {
-      session->lifetime.invalidate();
-      return false;
-    }
-    return session->lifetime.valid();
+    const auto capture = current_capture(session);
+    return capture && ![capture->stream failed] && session->lifetime.valid();
   }
 
   bool capture_ready(const session_ptr &session) {
-    return session && session->captured && healthy(session);
+    const auto capture = current_capture(session);
+    return capture && capture->captured && healthy(session);
   }
 
-  void confirm_capture(const session_ptr &session) {
-    session->captured = true;
+  void confirm_capture(const capture_ptr &capture) {
+    capture->captured = true;
   }
 
-  CGDirectDisplayID display_id(const session_ptr &session) {
-    return session->display;
+  capture_ptr current_capture(const session_ptr &session) {
+    if (!session) return {};
+    const std::lock_guard lock {session->capture_mutex};
+    return session->capture;
   }
 
-  CMSampleBufferRef copy_first_frame(const session_ptr &session) {
-    return healthy(session) && session->first_frame ?
-      (CMSampleBufferRef) CFRetain(session->first_frame) : nullptr;
+  bool frames_allowed(const session_ptr &session, const capture_ptr &capture) {
+    return session->lifetime.valid() && session->topology_revision == session->confirmed_topology.load() &&
+      current_capture(session) == capture && ![capture->stream failed];
   }
 
-  CMSampleBufferRef copy_frame(const session_ptr &session, std::chrono::nanoseconds timeout) {
-    return [session->capture copyLatestSampleBufferWaiting:timeout.count()];
+  CGDirectDisplayID display_id(const capture_ptr &capture) {
+    return capture->display;
+  }
+
+  CMSampleBufferRef copy_first_frame(const capture_ptr &capture) {
+    return capture->first_frame ? (CMSampleBufferRef) CFRetain(capture->first_frame) : nullptr;
+  }
+
+  CMSampleBufferRef copy_frame(const capture_ptr &capture, std::chrono::nanoseconds timeout) {
+    return [capture->stream copyLatestSampleBufferWaiting:timeout.count()];
   }
 }

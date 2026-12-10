@@ -15,7 +15,8 @@
 #include <vector>
 
 namespace aurora::cursor_shape {
-  inline constexpr std::uint16_t max_dimension = 128;  ///< Largest supported cursor width or height in pixels.
+  inline constexpr std::uint16_t max_dimension = 256;  ///< Largest supported cursor width or height in pixels.
+  inline constexpr std::uint16_t max_dpi = 768;  ///< Maximum DPI described by the extended wire format.
 
   /** @brief A published cursor snapshot with tightly packed, top-down RGBA8888 pixels. */
   struct shape_t {
@@ -88,6 +89,9 @@ namespace aurora::cursor_shape {
    * @return The JSON body, or an empty string if an uncached bitmap could not be encoded.
    */
   std::string serialize_json(const shape_t &shape, std::uint64_t since, const std::vector<std::string> &cached_ids);
+
+  /** @brief Fit the current bitmap to the limits of clients without extended cursor support. */
+  shape_t legacy_shape(shape_t shape);
 
   /** @brief Optional parameters accepted by the cursor endpoint. */
   struct query_t {

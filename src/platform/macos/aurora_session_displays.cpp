@@ -44,6 +44,8 @@ namespace aurora::session_display {
     /** @brief Capture-independent snapshot of selectable, extended Quartz displays. */
     class quartz_backend final: public backend {
     public:
+      bool supports_mixed_aspect() const override { return true; }
+
       bool available() const override {
         return native_monitor::driver_available();
       }

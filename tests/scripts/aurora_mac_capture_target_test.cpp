@@ -39,6 +39,10 @@ int main() {
   require(!capture_geometry(1470, 0, 2940, 1912, 1920, 0, &*virtual_screen), "virtual fallback cannot hide conflicting pixel mode data");
   const auto moved_target = capture_geometry(1480, 0, 2940, 1912, 0, 0, &*virtual_screen);
   require(moved_target && !same_geometry(*moved_target, *virtual_screen), "reconfiguration invalidates the pinned pointer target");
+  const auto portrait = make_geometry(1480, 0, 956, 1470, 1912, 2940);
+  require(portrait && !compatible_output(*portrait, 2940, 1912), "a rotated source needs aspect-preserving capture");
+  require(!absolute_point(*portrait, 1470, 0, 2940, 1912, 1487, 4) &&
+    absolute_point(*portrait, 1480, 0, 956, 1470, 1487, 4), "resume pointer mapping only with the rebuilt capture viewport");
 
   const auto center = absolute_point(*right, 1470, 0, 1280, 720, 2110, 360);
   require(center && center->x == 2110 && center->y == 360, "global position is not translated twice");
