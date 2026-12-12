@@ -262,9 +262,13 @@ namespace aurora::session_display {
         return true;
       }
 
-      std::optional<std::vector<capture_output>> inventory() {
+      std::optional<std::vector<capture_output>> inventory(std::string_view exclusive_device = {}) {
         const auto active = api->queryDisplayConfig(QueryType::Active);
         if (!active || !usable_desktop(*active)) return {};
+        if (!exclusive_device.empty() &&
+            (active->m_paths.size() != 1 || api->getDeviceId(active->m_paths.front()) != exclusive_device)) {
+          return {};
+        }
         std::vector<capture_output> outputs;
         for (const auto &path : active->m_paths) {
           const auto key = identity(path);
@@ -399,6 +403,23 @@ namespace aurora::session_display {
       return result;
     }
 
+    result windows_display_backend::display_off_inventory(std::string_view device_id, display_mode mode) const {
+      if (device_id.empty()) return result {status::not_ready};
+      std::lock_guard lock {state->mutex};
+      auto outputs = state->inventory(device_id);
+      if (!outputs || outputs->size() != 1 || !outputs->front().entry.ready) {
+        return result {status::not_ready};
+      }
+      auto output = std::move(outputs->front().entry);
+      output.name = "Aurora Virtual Display";
+      output.virtual_output = true;
+      result reply {status::ok};
+      reply.active = output.id;
+      reply.video_mode = mode;
+      reply.displays.push_back(std::move(output));
+      return reply;
+    }
+
     display_id windows_display_backend::capture_id(std::string_view name) const {
       if (name.empty()) return 0;
       std::lock_guard lock {state->mutex};
@@ -482,6 +503,10 @@ namespace aurora::session_display {
 
   const backend &windows_backend() {
     return native_backend();
+  }
+
+  result windows_display_off_inventory(std::string_view device_id, display_mode mode) {
+    return native_backend().display_off_inventory(device_id, mode);
   }
 
   display_id windows_capture_id(std::string_view output_name) {

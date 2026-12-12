@@ -328,6 +328,48 @@ namespace {
     CHECK(replay.state == status::ok && f.platform.capture_id(R"(\\.\DISPLAY5)") == second.affected);
     CHECK(owner.cleanup() && f.api->active.m_paths.size() == 3);
   }
+
+  void privacy_topology_precedes_capture(bool keep_existing_virtual) {
+    fixture f;
+    controller owner;
+    f.api->active = {};
+    append_active(f.api->active, 1, 1, 0, 0);
+    append_active(f.api->active, 2, 2, 1920, 0);
+    if (keep_existing_virtual) append_active(f.api->active, existing_virtual, 3, -1920, 0);
+    const auto before = f.api->active;
+    const auto old_source = f.platform.capture_id(R"(\\.\DISPLAY1)");
+    owner.capture.enable();
+    owner.capture.set_inventory_source(old_source);
+    const auto output_id = keep_existing_virtual ? existing_virtual : virtual_target;
+    const auto virtual_device = f.api->getDeviceId(path(output_id, 5, true));
+    const display_mode stream_mode {1920, 1080, 60};
+    CHECK(f.platform.display_off_inventory(virtual_device, stream_mode).state == status::not_ready);
+
+    f.api->active = {};
+    append_active(f.api->active, output_id, 5, 0, 0);
+    const auto display_off = f.platform.display_off_inventory(virtual_device, stream_mode);
+    CHECK(display_off.state == status::ok && display_off.displays.size() == 1);
+    CHECK(display_off.active && display_off.active != old_source);
+    CHECK(owner.capture.snapshot().active == old_source);
+    const auto &output = display_off.displays.front();
+    CHECK(output.id == display_off.active && output.ready && output.virtual_output &&
+          output.width == 1920 && output.height == 1080 && !output.removable && !output.selectable);
+    CHECK(!display_off.can_create && !display_off.can_select && !display_off.can_configure);
+    CHECK(f.platform.display_off_inventory("unrelated-device", stream_mode).state == status::not_ready);
+    f.api->active = before;
+    CHECK(f.platform.display_off_inventory(virtual_device, stream_mode).state == status::not_ready);
+
+    owner.capture.set_inventory_source(display_off.active);
+    const auto restoring = owner.list_without_capture(f.platform, [] { return true; }, stream_mode);
+    CHECK(restoring.state == status::ok && !restoring.active && !restoring.can_select && !restoring.can_create);
+    CHECK(restoring.displays.size() == (keep_existing_virtual ? 3u : 2u));
+    CHECK(owner.capture.snapshot().active == display_off.active);
+    CHECK(owner.list_without_capture(f.platform, [] { return false; }, stream_mode).state == status::denied);
+    CHECK(std::ranges::any_of(restoring.displays, [&](const auto &row) { return row.id == display_off.active; }) == keep_existing_virtual);
+    owner.capture.set_inventory_source(old_source);
+    const auto restored = owner.apply({operation::list}, f.platform, [] { return true; }, true, stream_mode);
+    CHECK(restored.state == status::ok && restored.active == old_source && restored.can_select);
+  }
 }
 
 int main() {
@@ -337,6 +379,8 @@ int main() {
     exact_capture_after_topology_transition();
     failure_paths();
     controller_readd();
+    privacy_topology_precedes_capture(false);
+    privacy_topology_precedes_capture(true);
     std::puts("PASS: temporary extension, stable capture mapping, new lease IDs and precise rollback");
   } catch (const std::exception &error) {
     std::fprintf(stderr, "Windows display fixture failed: %s\n", error.what());

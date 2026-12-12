@@ -7,6 +7,7 @@
 // standard includes
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -217,7 +218,8 @@ namespace display_device {
    * @return ID of the active virtual output, or an empty string on failure.
    */
   [[nodiscard]] std::string aurora_close_local_displays(int width, int height);
-  [[nodiscard]] bool aurora_restore_local_displays();
+  /** @brief Revert only display-off and run optional lease cleanup once the prior layout is back. */
+  [[nodiscard]] bool aurora_restore_local_displays(std::function<void()> completed = {});
   [[nodiscard]] bool aurora_screensaver_supported();
   /** @brief Whether the authorized ordinary service desktop may try WGC. */
   [[nodiscard]] bool aurora_service_wgc_available();

@@ -2534,20 +2534,33 @@ namespace stream {
       auto command = request;
       bool can_configure = false;
 #if defined(_WIN32)
+      const auto &backend = displays::windows_backend();
+      const bool listing = command.action == displays::operation::list;
+      if (listing && !session.privacy_display.empty()) {
+        // Display-off changes the Windows topology before the rebuilt encoder sends a frame.
+        auto reply = displays::windows_display_off_inventory(session.privacy_display, mode);
+        if (reply.state == displays::status::ok)
+          return authorized() ? std::move(reply) : displays::result {displays::status::denied};
+      }
       std::uint64_t desktop_epoch = 0;
       if (aurora::host_service::active()) {
         const auto desktop = displays::current_service_capture_desktop();
-        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary ||
-            !aurora::host_service::same_desktop(desktop.epoch, session.service_video_generation.load(std::memory_order_acquire))) {
+        if (desktop.kind != aurora::host_service::desktop_kind::Ordinary) {
           return displays::result {displays::status::not_ready};
+        }
+        if (!aurora::host_service::same_desktop(desktop.epoch, session.service_video_generation.load(std::memory_order_acquire))) {
+          return listing ? session.display_control.list_without_capture(backend, authorized, mode)
+                         : displays::result {displays::status::not_ready};
         }
         desktop_epoch = desktop.epoch;
       }
       session.display_control.capture.set_inventory_source(session.display_source.load(std::memory_order_acquire));
+      const auto active_display = session.display_control.capture.snapshot().active;
+      if (listing && !active_display)
+        return session.display_control.list_without_capture(backend, authorized, mode);
       can_configure = session.display_switch_opt_in &&
-                      video::windows_can_configure(session.display_control.capture.snapshot().active);
+                      video::windows_can_configure(active_display);
       if (command.action == displays::operation::create && !command.mode.width) command.mode = mode;
-      const auto &backend = displays::windows_backend();
 #else
       can_configure = session.display_switch_opt_in && video::aurora_macos_can_configure();
   #ifdef AURORA_MACOS_PRIVACY_PREVIEW
@@ -2558,13 +2571,8 @@ namespace stream {
 #endif
       auto reply = session.display_control.apply(command, backend, authorized, session.display_switch_opt_in, mode, can_configure);
 #if defined(_WIN32)
-      if (reply.active && !session.privacy_display.empty() && display_device::aurora_only_display_active(session.privacy_display)) {
-        const auto active = std::ranges::find(reply.displays, reply.active, &displays::display::id);
-        if (active != reply.displays.end()) {
-          active->name = "Aurora Virtual Display";
-          active->virtual_output = true;
-        }
-      }
+      if (listing && reply.state == displays::status::not_ready && !reply.displays.empty())
+        reply.state = displays::status::ok;
 #endif
       if ((request.action != displays::operation::select && request.action != displays::operation::configure) ||
           reply.state != displays::status::pending) return reply;
@@ -2820,10 +2828,6 @@ namespace stream {
 
     bool aurora_displays_close(session_t &session) {
       if (aurora_displays_owned(session)) return aurora_displays_closed(session);
-      if (session.display_control.owns_virtual_displays()) {
-        BOOST_LOG(info) << "Aurora display-off is unavailable while the session owns virtual displays";
-        return false;
-      }
       auto &capture = session.display_control.capture;
       bool cleared_override = false;
       {
@@ -2833,7 +2837,8 @@ namespace stream {
         }
         if (capture.owns_override()) {
           if (session.owns_windows_capture && !video::activate_windows_display_encoding(0, {})) {
-            return false;
+            // A stopped async capture has no prepared encoder to clear.
+            aurora::session_display::set_windows_capture_target(0);
           }
           session.owns_windows_capture = false;
           capture.clear_capture_override();
@@ -2854,15 +2859,14 @@ namespace stream {
       return aurora_displays_owned(session);
     }
 
-    bool aurora_displays_restore(session_t &session, bool coverage_lost) {
+    bool aurora_displays_restore(session_t &session) {
       if (!aurora_displays_owned(session)) return true;
-      const bool restored = display_device::aurora_restore_local_displays();
-      if (!restored && !coverage_lost) {
+      if (!display_device::aurora_restore_local_displays()) {
         return false;
       }
       session.privacy_display.clear();
       mail::man->event<int>(mail::switch_display)->raise(0);
-      return restored;
+      return true;
     }
 #endif
 
@@ -2939,11 +2943,17 @@ namespace stream {
       }
 #endif
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-      if (!session.display_control.cleanup()) {
-        BOOST_LOG(warning) << "Could not confirm removal of a Windows session virtual display";
-      }
       aurora_privacy_release(session);
-      if (aurora_displays_owned(session)) std::ignore = display_device::aurora_restore_local_displays();
+      const auto cleanup = [close = session.display_control.take_cleanup()] {
+        if (!close()) {
+          BOOST_LOG(warning) << "Could not confirm removal of a Windows session virtual display";
+        }
+      };
+      if (aurora_displays_owned(session)) {
+        std::ignore = display_device::aurora_restore_local_displays(cleanup);
+      } else {
+        cleanup();
+      }
       if (config::aurora_privacy_screensaver) display_device::aurora_screensaver_release();
 #endif
       // Reset input on session stop to avoid stuck repeated keys

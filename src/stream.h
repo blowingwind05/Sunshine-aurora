@@ -156,7 +156,7 @@ namespace stream {
      * @param coverage_lost Whether to clear privacy ownership while Windows retries a failed restoration.
      * @return Whether the layout was restored immediately or there was no layout to restore.
      */
-    bool aurora_displays_restore(session_t &session, bool coverage_lost = false);
+    bool aurora_displays_restore(session_t &session);
 #endif
   }  // namespace session
 }  // namespace stream

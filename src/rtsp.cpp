@@ -906,7 +906,7 @@ namespace rtsp_stream {
       }
       if (aurora_displays_owned(slot) && !aurora_displays_closed(slot)) {
         BOOST_LOG(warning) << "Aurora display-off lost its virtual output or exclusive layout; restoring local displays";
-        aurora_displays_restore(slot, true);
+        aurora_displays_restore(slot);
       }
     }
 
@@ -977,14 +977,37 @@ namespace rtsp_stream {
         aurora_privacy_release(slot);
         return "off";
       }
-      if (!display_device::aurora_wgc_capture_selected() || !display_device::aurora_screensaver_supported()) {
-        if (aurora::host_service::active()) {
-          BOOST_LOG(info) << "Aurora service privacy requires active ordinary-desktop WGC and capture exclusion support";
+      const bool opening_displays = aurora_displays_owned(slot);
+      if (opening_displays) {
+        // Reuse the curtain across the topology change when possible. A virtual
+        // output using desktop duplication can still restore WGC on a physical output.
+        std::ignore = aurora_privacy_acquire(slot);
+        if (!aurora_displays_restore(slot)) {
+          if (aurora_displays_closed(slot)) aurora_privacy_release(slot);
+          return confirmed_mode();
         }
+
+        const auto can_continue = [&] {
+          return aurora_privacy_can_control(slot) && aurora::host_service::ordinary_desktop_allowed();
+        };
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (can_continue() && !display_device::aurora_screensaver_active() &&
+               std::chrono::steady_clock::now() < deadline) {
+          aurora_privacy_release(slot);
+          if (aurora_privacy_acquire(slot)) break;
+          std::this_thread::sleep_for(100ms);
+        }
+        if (!can_continue() || !nvhttp::aurora_screensaver_client_authorized(cert)) return "unavailable";
+        if (!display_device::aurora_screensaver_active()) {
+          if (aurora_displays_close(slot)) {
+            aurora_privacy_release(slot);
+            return confirmed_mode();
+          }
+          return "unavailable";
+        }
+      } else if (!aurora_privacy_acquire(slot)) {
         return confirmed_mode();
       }
-      if (!aurora_displays_restore(slot)) return "unavailable";
-      if (!aurora_privacy_acquire(slot)) return confirmed_mode();
 
       // The video/control workers can disconnect while the UI thread starts.
       // Keep ownership until the existing shutdown path joins those workers.

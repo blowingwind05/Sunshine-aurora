@@ -106,6 +106,10 @@ namespace aurora::session_display {
     result apply(const command &request, const backend &platform, const std::function<bool()> &authorized,
       bool switching_available, display_mode stream_mode = {}, bool configuring_available = false);
 
+    /** @brief List the current topology without a confirmed video output. */
+    result list_without_capture(const backend &platform, const std::function<bool()> &authorized,
+      display_mode stream_mode) const;
+
     /** @brief Whether a display lease, exact capture route or confirmed media mode requires exclusive admission. */
     bool exclusive() const;
 
@@ -121,6 +125,9 @@ namespace aurora::session_display {
     /** @brief Release all leases after video and input have stopped. */
     bool cleanup();
 
+    /** @brief Transfer lease cleanup to the display restoration operation. */
+    std::function<bool()> take_cleanup();
+
   private:
     struct owned_display {
       display_id id;
@@ -131,7 +138,8 @@ namespace aurora::session_display {
 
     /** @brief Scope topology to the session and recheck authorization before publishing it. */
     result describe(status state, display_id affected, const backend &platform,
-      const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode, bool configuring_available) const;
+      const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode,
+      bool configuring_available, const capture_state &capture_state) const;
 
     std::vector<owned_display> owned;
     std::set<display_id> removed;

@@ -1190,6 +1190,13 @@ namespace platf {
 
         // Don't include the display in the list if we can't actually capture it
         if (desc.AttachedToDesktop && dxgi::test_dxgi_duplication(adapter, output, true)) {
+#ifdef AURORA_SUNSHINE_HOST
+          MONITORINFO info {sizeof(MONITORINFO)};
+          if (desc.Monitor && GetMonitorInfoW(desc.Monitor, &info) && (info.dwFlags & MONITORINFOF_PRIMARY)) {
+            display_names.insert(display_names.begin(), std::move(device_name));
+            continue;
+          }
+#endif
           display_names.emplace_back(std::move(device_name));
         }
       }
@@ -1223,27 +1230,20 @@ namespace platf {
       return std::nullopt;
     }
 
-    std::optional<aurora_capture_dimensions> size;
     // Query only active display modes. DXGI capture probing at this point would
     // repeat encoder detection and slow down an ordinary GameStream handshake.
     for (const auto &output : display_device::enumerate_devices()) {
       if (!output.m_info || output.m_display_name.empty() ||
-          (!configured.empty() && output.m_display_name != configured)) {
+          (configured.empty() ? !output.m_info->m_primary : output.m_display_name != configured)) {
         continue;
       }
       const auto &resolution = output.m_info->m_resolution;
       if (!resolution.m_width || !resolution.m_height) {
         continue;
       }
-      const aurora_capture_dimensions candidate {resolution.m_width, resolution.m_height};
-      // Automatic capture can choose any available output. Different modes
-      // mean we cannot safely announce one geometry before the session starts.
-      if (size && *size != candidate) {
-        return std::nullopt;
-      }
-      size = candidate;
+      return aurora_capture_dimensions {resolution.m_width, resolution.m_height};
     }
-    return size;
+    return std::nullopt;
   }
 #endif
 

@@ -1530,7 +1530,7 @@ namespace nvhttp {
 #if defined(AURORA_SUNSHINE_HOST) && (defined(_WIN32) || defined(__APPLE__))
     if constexpr (std::is_same_v<SunshineHTTPS, T>) {
       // An active stream can select another capture display.
-      if (!aurora::host_service::active() && pair_status && rtsp_stream::session_count() == 0) {
+      if (pair_status && rtsp_stream::session_count() == 0 && aurora::host_service::ordinary_desktop_allowed()) {
         if (const auto size = platf::aurora_capture_size()) {
           tree.put("root.AuroraDisplayWidth", size->first);
           tree.put("root.AuroraDisplayHeight", size->second);

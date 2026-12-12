@@ -13,6 +13,7 @@
 #include <regex>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 // lib includes
 #include <boost/algorithm/string.hpp>
@@ -71,6 +72,8 @@ namespace display_device {
 
 #if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
     std::atomic<bool> aurora_display_off_active = false;  ///< Suppress power requests until privacy topology is reverted.
+    std::unique_ptr<SettingsManagerInterface> privacy_settings;  ///< Serialized by the ordinary display scheduler.
+    std::function<void()> after_privacy_restore;  ///< Releases session leases after their original topology is restored.
 #endif
 
     /**
@@ -717,11 +720,27 @@ namespace display_device {
       try_indefinitely_with_delay  ///< Keep trying to revert indefinitely, but delay the first try by some amount of time.
     };
 
+    enum class revert_scope { all, privacy };
+
+    /** @brief Restore the pre-privacy layout before reverting the ordinary stream settings. */
+    SettingsManagerInterface::RevertResult revert_settings(SettingsManagerInterface &settings, revert_scope scope) {
+      using enum SettingsManagerInterface::RevertResult;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+      if (privacy_settings) {
+        const auto result = privacy_settings->revertSettings();
+        if (result != Ok) return result;
+        aurora_display_off_active = false;
+        if (auto completed = std::exchange(after_privacy_restore, {})) completed();
+      }
+#endif
+      return scope == revert_scope::all ? settings.revertSettings() : Ok;
+    }
+
     /**
      * @brief Reverts the configuration based on the provided option.
      * @note This is function does not lock mutex.
      */
-    void revert_configuration_unlocked(const revert_option_e option) {
+    void revert_configuration_unlocked(const revert_option_e option, revert_scope scope = revert_scope::all) {
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
         return;
@@ -734,12 +753,9 @@ namespace display_device {
         scheduler_option.m_execution = SchedulerOptions::Execution::ScheduledOnly;
       }
 
-      DD_DATA.sm_instance->schedule([try_once = (option == revert_option_e::try_once), tried_out_devices = StringSet {}](auto &settings_iface, auto &stop_token) mutable {
+      DD_DATA.sm_instance->schedule([try_once = (option == revert_option_e::try_once), scope, tried_out_devices = StringSet {}](auto &settings_iface, auto &stop_token) mutable {
         if (try_once) {
-          [[maybe_unused]] const auto result = settings_iface.revertSettings();
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          if (result == SettingsManagerInterface::RevertResult::Ok) aurora_display_off_active = false;
-#endif
+          std::ignore = revert_settings(settings_iface, scope);
           stop_token.requestStop();
           return;
         }
@@ -759,17 +775,14 @@ namespace display_device {
 
           return parsed_devices;
         }()};
-        if (available_devices == tried_out_devices) {
+        if (scope == revert_scope::all && available_devices == tried_out_devices) {
           BOOST_LOG(debug) << "Skipping reverting configuration, because no newly added/removed devices were detected since last check. Currently available devices:\n"
                            << toJson(available_devices);
           return;
         }
 
         using enum SettingsManagerInterface::RevertResult;
-        if (const auto result {settings_iface.revertSettings()}; result == Ok) {
-#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
-          aurora_display_off_active = false;
-#endif
+        if (const auto result {revert_settings(settings_iface, scope)}; result == Ok) {
           stop_token.requestStop();
           return;
         } else if (result == ApiTemporarilyUnavailable) {
@@ -792,6 +805,11 @@ namespace display_device {
     revert_configuration_unlocked(revert_option_e::try_once);
     DD_DATA.config_revert_delay = video_config.dd.config_revert_delay;
     DD_DATA.sm_instance = nullptr;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+    auto privacy_path = persistence_filepath;
+    privacy_path += ".aurora-display-off";
+    privacy_settings = make_settings_manager(privacy_path, video_config);
+#endif
 
     // If we fail to create settings manager, this means platform is not supported, and
     // we will need to provided error-free pass-trough in other methods
@@ -824,6 +842,10 @@ namespace display_device {
         }
 
         DD_DATA.sm_instance = nullptr;
+#if defined(_WIN32) && defined(AURORA_SUNSHINE_HOST)
+        privacy_settings.reset();
+        after_privacy_restore = {};
+#endif
       }
     };
 
@@ -1013,15 +1035,18 @@ namespace display_device {
     return mode && mode->width == resolution->m_width && mode->height == resolution->m_height;
   }
 
-  bool aurora_restore_local_displays() {
+  bool aurora_restore_local_displays(std::function<void()> completed) {
     std::lock_guard lock {DD_DATA.mutex};
-    if (!DD_DATA.sm_instance) return false;
-    const auto result = DD_DATA.sm_instance->execute([](auto &settings) { return settings.revertSettings(); });
-    if (result == SettingsManagerInterface::RevertResult::Ok) {
-      aurora_display_off_active = false;
-      return true;
+    if (!DD_DATA.sm_instance) {
+      if (completed) completed();
+      return false;
     }
-    revert_configuration_unlocked(revert_option_e::try_indefinitely);
+    const auto result = DD_DATA.sm_instance->execute([&](auto &settings) {
+      if (completed) after_privacy_restore = std::move(completed);
+      return revert_settings(settings, revert_scope::privacy);
+    });
+    if (result == SettingsManagerInterface::RevertResult::Ok) return true;
+    revert_configuration_unlocked(revert_option_e::try_indefinitely, revert_scope::privacy);
     return false;
   }
 
@@ -1038,9 +1063,9 @@ namespace display_device {
     const auto virtual_displays = aurora_virtual_displays();
     if (virtual_displays.empty()) return {};
 
-    // Prefer an inactive virtual display so restoring the layout also returns capture to a physical output.
+    // Reuse an active virtual display. The privacy manager restores the topology captured here.
     const auto selected = std::ranges::min_element(virtual_displays, [](const auto &left, const auto &right) {
-      if (left.m_info.has_value() != right.m_info.has_value()) return !left.m_info.has_value();
+      if (left.m_info.has_value() != right.m_info.has_value()) return left.m_info.has_value();
       return left.m_device_id < right.m_device_id;
     });
     const auto config = aurora_virtual_display_configuration(selected->m_device_id, width, height);
@@ -1048,16 +1073,26 @@ namespace display_device {
     bool applied = false;
     {
       std::lock_guard lock {DD_DATA.mutex};
-      if (!DD_DATA.sm_instance) return {};
-      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings) {
+      if (!DD_DATA.sm_instance || !privacy_settings) return {};
+      const auto result = DD_DATA.sm_instance->execute([&config](auto &settings, auto &stop_token) {
+        using enum SettingsManagerInterface::ApplyResult;
+        if (revert_settings(settings, revert_scope::privacy) != SettingsManagerInterface::RevertResult::Ok)
+          return ApiTemporarilyUnavailable;
+        stop_token.requestStop();
         aurora_display_off_active = true;
-        return settings.applySettings(*config);
+        const auto applied = privacy_settings->applySettings(*config);
+        if (applied != DisplayModePrepFailed) return applied;
+
+        auto native_mode = *config;
+        native_mode.m_resolution.reset();
+        BOOST_LOG(info) << "Aurora display-off is retrying with the virtual output's available size";
+        return privacy_settings->applySettings(native_mode);
       });
       applied = result == SettingsManagerInterface::ApplyResult::Ok;
     }
-    if (applied && aurora_only_display_active(config->m_device_id, config->m_resolution)) return config->m_device_id;
+    if (applied && aurora_only_display_active(config->m_device_id)) return config->m_device_id;
 
-    BOOST_LOG(warning) << "Virtual output could not match the current video size " << width << 'x' << height << "; restoring the display layout.";
+    BOOST_LOG(warning) << "Aurora could not switch to the virtual output; restoring the display layout.";
     std::ignore = aurora_restore_local_displays();
     return {};
   }

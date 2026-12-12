@@ -94,10 +94,9 @@ namespace aurora::session_display {
   }
 
   result controller::describe(status state, display_id affected, const backend &platform,
-    const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode, bool configuring_available) const {
+    const std::function<bool()> &authorized, bool switching_available, display_mode stream_mode, bool configuring_available,
+    const capture_state &capture_state) const {
     if (!authorized()) return result {status::denied};
-    const auto capture_state = capture.snapshot();
-    if (!capture_state.active) return result {status::not_ready};
     auto topology = platform.topology();
     if (!topology) return result {status::not_ready};
 
@@ -113,7 +112,8 @@ namespace aurora::session_display {
     if (!reply.pending) {
       reply.video_mode = capture_state.video_mode.width ? capture_state.video_mode : stream_mode;
     }
-    const bool inventory_allowed = (capture_state.inventory_safe || switching_available) && !capture_state.pending;
+    const bool inventory_allowed = capture_state.active &&
+      (capture_state.inventory_safe || switching_available) && !capture_state.pending;
     reply.can_create = inventory_allowed && owned.size() < max_leases &&
       removed.size() < max_retired && platform.available();
     for (auto &target : *topology) {
@@ -137,6 +137,8 @@ namespace aurora::session_display {
     reply.can_configure = reply.active && configuring_available;
     if (!reply.active) {
       reply.can_create = false;
+      reply.can_select = false;
+      for (auto &display : reply.displays) display.removable = false;
       if (reply.state == status::ok) reply.state = status::not_ready;
     } else if (reply.can_select && !reply.pending) {
       const auto active = std::ranges::find(reply.displays, reply.active, &display::id);
@@ -150,6 +152,15 @@ namespace aurora::session_display {
     return authorized() ? std::move(reply) : result {status::denied};
   }
 
+  result controller::list_without_capture(const backend &platform, const std::function<bool()> &authorized,
+    display_mode stream_mode) const {
+    if (!authorized()) return result {status::denied};
+    if (!capture.snapshot().enabled) return result {status::unsupported};
+    auto reply = describe(status::ok, 0, platform, authorized, false, stream_mode, false, {});
+    if (reply.state == status::not_ready && !reply.displays.empty()) reply.state = status::ok;
+    return reply;
+  }
+
   result controller::apply(const command &request, const backend &platform, const std::function<bool()> &authorized,
     bool switching_available, display_mode stream_mode, bool configuring_available) {
     configuring_available = configuring_available && switching_available;
@@ -159,7 +170,9 @@ namespace aurora::session_display {
     if (request.action == operation::select && !switching_available) return result {status::switch_unavailable};
     if (!state.active) return result {status::not_ready};
     const auto describe_now = [&](status state, display_id affected = 0) {
-      return describe(state, affected, platform, authorized, switching_available, stream_mode, configuring_available);
+      const auto current_capture = capture.snapshot();
+      if (!current_capture.active) return result {status::not_ready};
+      return describe(state, affected, platform, authorized, switching_available, stream_mode, configuring_available, current_capture);
     };
     const auto describe_created = [&](display_id id) {
       auto reply = describe_now(status::ok, id);
@@ -307,12 +320,17 @@ namespace aurora::session_display {
   }
 
   bool controller::cleanup() {
-    bool closed = true;
-    for (const auto &owner : owned) {
-      if (!owner.native->close()) closed = false;
-    }
-    owned.clear();
+    return take_cleanup()();
+  }
+
+  std::function<bool()> controller::take_cleanup() {
     create_requests.clear();
-    return closed;
+    return [leases = std::exchange(owned, {})] {
+      bool closed = true;
+      for (const auto &owner : leases) {
+        if (!owner.native->close()) closed = false;
+      }
+      return closed;
+    };
   }
 }
